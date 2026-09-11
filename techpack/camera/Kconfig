@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config ONEPLUS_CAMERA
+	bool "OnePlus SM8250 camera support"
+	depends on ARCH_KONA
+	help
+	  Say Y here to build the OnePlus SM8250 additions to the Spectra
+	  camera driver: the vendor CCI control interface, the OnSemi OIS
+	  controller support, sensor module identification, GC5035 OTP defect
+	  correction, factory-test register sequences and the request-manager,
+	  ISP and CPAS tuning the OnePlus camera HAL depends on.
+
+	  These extend the userspace ABI and change driver behaviour in ways
+	  that only the OnePlus camera stack expects.  Say N on any target
+	  that runs a stock Qualcomm camera HAL; the driver then behaves
+	  exactly as the CLO camera-kernel release it is based on.

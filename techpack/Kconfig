@@ -1,5 +1,6 @@
 menu "Tech packages"
 
+source "techpack/camera/Kconfig"
 source "techpack/data/Kconfig"
 
 endmenu
