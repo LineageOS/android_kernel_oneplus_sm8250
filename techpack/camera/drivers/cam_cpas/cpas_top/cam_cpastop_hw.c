@@ -582,6 +582,52 @@ done:
 	return IRQ_HANDLED;
 }
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The IPE and BPS read paths on Kona are left ungoverned by the CAMNOC
+ * QoS generators the CLO tables program, so an image-processing burst
+ * starves the real-time IFE write path and drops preview frames.  The
+ * OnePlus camera stack expects both read generators to be put into
+ * limiter mode with a fixed shaping rate before any processing starts.
+ */
+struct cam_cpastop_qos_reg {
+	uint32_t offset;
+	uint32_t value;
+};
+
+#define CAMNOC_QOSGEN_MAINCTL_LIMITER	0x2
+#define CAMNOC_QOSGEN_SHAPING_RATE	0x14141414
+
+static const struct cam_cpastop_qos_reg cam_cpastop_kona_qos[] = {
+	/* ipe_0_rd_qosgen */
+	{ 0x2208, CAMNOC_QOSGEN_MAINCTL_LIMITER },
+	{ 0x2220, CAMNOC_QOSGEN_SHAPING_RATE },
+	{ 0x2224, CAMNOC_QOSGEN_SHAPING_RATE },
+	/* ipe_1_bps_rd_qosgen */
+	{ 0x2308, CAMNOC_QOSGEN_MAINCTL_LIMITER },
+	{ 0x2320, CAMNOC_QOSGEN_SHAPING_RATE },
+	{ 0x2324, CAMNOC_QOSGEN_SHAPING_RATE },
+};
+
+static void cam_cpastop_program_qos(struct cam_hw_info *cpas_hw)
+{
+	struct cam_cpas *cpas_core = (struct cam_cpas *)cpas_hw->core_info;
+	struct cam_hw_soc_info *soc_info = &cpas_hw->soc_info;
+	void __iomem *camnoc;
+	unsigned int i;
+
+	if (soc_info->hw_version != CAM_CPAS_TITAN_480_V100)
+		return;
+
+	camnoc = soc_info->reg_map[
+		cpas_core->regbase_index[CAM_CPAS_REG_CAMNOC]].mem_base;
+
+	for (i = 0; i < ARRAY_SIZE(cam_cpastop_kona_qos); i++)
+		cam_io_w_mb(cam_cpastop_kona_qos[i].value,
+			camnoc + cam_cpastop_kona_qos[i].offset);
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 static int cam_cpastop_poweron(struct cam_hw_info *cpas_hw)
 {
 	int i, reg_val;
@@ -615,6 +661,10 @@ static int cam_cpastop_poweron(struct cam_hw_info *cpas_hw)
 		reg_val |= errata_wa->data.reg_info.value;
 		scm_io_write(errata_wa->data.reg_info.offset, reg_val);
 	}
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	cam_cpastop_program_qos(cpas_hw);
+#endif
 
 	return 0;
 }
