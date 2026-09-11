@@ -1324,7 +1324,20 @@ static struct cam_vfe_bus_ver3_hw_info vfe480_bus_hw_info = {
 	},
 	.comp_done_shift = 6,
 	.top_irq_shift   = 7,
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * Consumed-address matching pairs a buffer-done interrupt with a
+	 * buffer by the address the bus reports having consumed.  The
+	 * OnePlus camera HAL predates it and does not program the bus so
+	 * that the reported address matches what the kernel recorded, so
+	 * every buffer-done is discarded as unmatched and no fence is ever
+	 * signalled.  Fall back to matching by resource, which is what the
+	 * HAL expects.
+	 */
+	.support_consumed_addr = false,
+#else
 	.support_consumed_addr = true,
+#endif
 };
 
 static struct cam_irq_register_set vfe480_bus_rd_irq_reg[1] = {
