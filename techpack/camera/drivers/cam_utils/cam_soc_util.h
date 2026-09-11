@@ -30,7 +30,16 @@
 #define CAM_SOC_MAX_BASE            CAM_SOC_MAX_BLOCK
 
 /* maximum number of device regulator */
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * OnePlus SM8250 camera nodes list the sensor rails and the autofocus
+ * rail together, which exceeds the five entries a stock Qualcomm node
+ * needs.
+ */
+#define CAM_SOC_MAX_REGULATOR       10
+#else
 #define CAM_SOC_MAX_REGULATOR       5
+#endif
 
 /* maximum number of device clock */
 #define CAM_SOC_MAX_CLK             32
