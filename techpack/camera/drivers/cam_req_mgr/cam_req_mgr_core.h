@@ -302,6 +302,10 @@ struct cam_req_mgr_connected_device {
 	struct cam_req_mgr_device_info  dev_info;
 	struct cam_req_mgr_kmd_ops     *ops;
 	void                           *parent;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	bool                            pending_req_valid;
+	struct cam_req_mgr_add_request  pending_req;
+#endif
 };
 
 /**

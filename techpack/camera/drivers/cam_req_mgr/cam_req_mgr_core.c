@@ -559,6 +559,11 @@ static void __cam_req_mgr_flush_req_slot(
 		}
 	}
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+	for (idx = 0; idx < link->num_devs; idx++)
+		link->l_dev[idx].pending_req_valid = false;
+#endif
+
 	in_q->wr_idx = 0;
 	in_q->rd_idx = 0;
 }
@@ -2304,6 +2309,90 @@ end:
 	return rc;
 }
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+static int __cam_req_mgr_mark_req_ready(struct cam_req_mgr_core_link *link,
+	struct cam_req_mgr_add_request *add_req);
+
+/*
+ * The OnePlus camera HAL can start a sensor before it has scheduled the
+ * matching request, so a device reports a request that CRM has no slot
+ * for yet.  Dropping it loses the first request of the session for that
+ * device, and the link never applies a request again because that
+ * device's readiness bit is never set.
+ *
+ * Keep one such request per device instead; the slot is created a moment
+ * later and __cam_req_mgr_apply_deferred_reqs() consumes it there.
+ *
+ * Called with link->req.lock held.
+ */
+static int __cam_req_mgr_defer_req(struct cam_req_mgr_core_link *link,
+	struct cam_req_mgr_add_request *add_req)
+{
+	struct cam_req_mgr_connected_device *dev;
+	int i;
+
+	for (i = 0; i < link->num_devs; i++) {
+		dev = &link->l_dev[i];
+		if (dev->dev_hdl != add_req->dev_hdl)
+			continue;
+
+		if (dev->pending_req_valid &&
+			dev->pending_req.req_id != add_req->req_id)
+			CAM_WARN(CAM_CRM,
+				"Replacing deferred req %lld with %lld for dev %s",
+				dev->pending_req.req_id, add_req->req_id,
+				dev->dev_info.name);
+
+		dev->pending_req = *add_req;
+		dev->pending_req_valid = true;
+		CAM_DBG(CAM_CRM,
+			"Deferring req %lld for dev %s until it is scheduled",
+			add_req->req_id, dev->dev_info.name);
+		return 0;
+	}
+
+	CAM_ERR(CAM_CRM, "req %lld not found in in_q", add_req->req_id);
+
+	return -ENOENT;
+}
+
+/*
+ * Consume the requests deferred above now that @req_id has a slot.
+ *
+ * Called with link->req.lock held.
+ */
+static void __cam_req_mgr_apply_deferred_reqs(
+	struct cam_req_mgr_core_link *link, int64_t req_id)
+{
+	struct cam_req_mgr_connected_device *dev;
+	int i, rc;
+
+	for (i = 0; i < link->num_devs; i++) {
+		dev = &link->l_dev[i];
+		if (!dev->pending_req_valid)
+			continue;
+
+		if (dev->pending_req.req_id < req_id) {
+			CAM_WARN(CAM_CRM,
+				"Dropping stale deferred req %lld for dev %s",
+				dev->pending_req.req_id, dev->dev_info.name);
+			dev->pending_req_valid = false;
+			continue;
+		}
+
+		if (dev->pending_req.req_id != req_id)
+			continue;
+
+		rc = __cam_req_mgr_mark_req_ready(link, &dev->pending_req);
+		if (rc)
+			CAM_WARN(CAM_CRM, "Deferred req %lld failed: %d",
+				dev->pending_req.req_id, rc);
+		else
+			dev->pending_req_valid = false;
+	}
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 /**
  * cam_req_mgr_process_sched_req()
  *
@@ -2370,6 +2459,10 @@ int cam_req_mgr_process_sched_req(void *priv, void *data)
 
 	link->open_req_cnt++;
 	__cam_req_mgr_inc_idx(&in_q->wr_idx, 1, in_q->num_slots);
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	__cam_req_mgr_apply_deferred_reqs(link, sched_req->req_id);
+#endif
 
 	if (slot->sync_mode == CAM_REQ_MGR_SYNC_MODE_SYNC) {
 		if (link->initial_sync_req == -1)
@@ -2849,12 +2942,28 @@ static int cam_req_mgr_cb_add_req(struct cam_req_mgr_add_request *add_req)
 	spin_unlock_bh(&link->link_state_spin_lock);
 
 	/* Validate if req id is present in input queue */
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * Deferring has to be atomic against the workqueue that fills the
+	 * input queue, or a slot created between the lookup and the defer
+	 * would leave the request waiting for a schedule that has already
+	 * happened, so the lookup is taken under the same lock.
+	 */
+	mutex_lock(&link->req.lock);
+	idx = __cam_req_mgr_find_slot_for_req(link->req.in_q, add_req->req_id);
+	if (idx < 0)
+		rc = __cam_req_mgr_defer_req(link, add_req);
+	mutex_unlock(&link->req.lock);
+	if (idx < 0)
+		goto end;
+#else
 	idx = __cam_req_mgr_find_slot_for_req(link->req.in_q, add_req->req_id);
 	if (idx < 0) {
 		CAM_ERR(CAM_CRM, "req %lld not found in in_q", add_req->req_id);
 		rc = -ENOENT;
 		goto end;
 	}
+#endif
 
 	task = cam_req_mgr_workq_get_task(link->workq);
 	if (!task) {
@@ -4165,6 +4274,14 @@ int cam_req_mgr_link_control(struct cam_req_mgr_link_control *control)
 				evt_data.req_id = 0;
 				if (dev->ops && dev->ops->process_evt)
 					dev->ops->process_evt(&evt_data);
+#ifdef CONFIG_ONEPLUS_CAMERA
+				/*
+				 * A pause without a flush would otherwise
+				 * leave a deferred request to be applied
+				 * after the link is resumed.
+				 */
+				dev->pending_req_valid = false;
+#endif
 			}
 			/* Destroy SOF watchdog timer */
 			spin_lock_bh(&link->link_state_spin_lock);
