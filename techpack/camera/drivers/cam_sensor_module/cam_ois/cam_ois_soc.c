@@ -77,6 +77,63 @@ static int cam_ois_get_dt_data(struct cam_ois_ctrl_t *o_ctrl)
  * This function is called from cam_ois_platform/i2c_driver_probe, it parses
  * the ois dt node.
  */
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * OnePlus camera nodes describe the OIS topology - which half of a
+ * master/slave pair this controller is, how its gyro is mounted, and
+ * which module and actuator vendor the part came from - so that the
+ * firmware download can select the right image and coefficients.  Every
+ * property has a default, since not all nodes carry all of them.
+ */
+static void cam_ois_read_u8_prop(struct device_node *of_node,
+	const char *name, uint8_t *value, uint8_t fallback)
+{
+	uint32_t read;
+
+	if (of_property_read_u32(of_node, name, &read)) {
+		*value = fallback;
+		CAM_DBG(CAM_OIS, "%s absent, using %u", name, fallback);
+		return;
+	}
+
+	*value = read;
+	CAM_DBG(CAM_OIS, "%s = %u", name, *value);
+}
+
+static void cam_ois_parse_topology(struct cam_ois_ctrl_t *o_ctrl,
+	struct device_node *of_node)
+{
+	const char *name = NULL;
+	uint8_t value;
+
+	cam_ois_read_u8_prop(of_node, "ois_gyro,position",
+			     &o_ctrl->ois_gyro_position, 1);
+	cam_ois_read_u8_prop(of_node, "ois_gyro,type",
+			     &o_ctrl->ois_gyro_vendor, 0x02);
+	cam_ois_read_u8_prop(of_node, "ois_module,vendor",
+			     &o_ctrl->ois_module_vendor, 0x01);
+	/* The property name is misspelled in the released bindings. */
+	cam_ois_read_u8_prop(of_node, "ois_actuator,vednor",
+			     &o_ctrl->ois_actuator_vendor, 0x01);
+	cam_ois_read_u8_prop(of_node, "ois,fw", &o_ctrl->ois_fw_flag, 0x01);
+
+	cam_ois_read_u8_prop(of_node, "ois,type", &value, CAM_OIS_MASTER);
+	o_ctrl->ois_type = (value < CAM_OIS_TYPE_MAX) ? value : CAM_OIS_MASTER;
+
+	cam_ois_read_u8_prop(of_node, "download,fw", &value, 0);
+	o_ctrl->cam_ois_download_fw_in_advance = value;
+
+	/*
+	 * The name selects the controller family.  It is a fallback: the
+	 * acquire packet overrides it with the name the camera HAL uses.
+	 */
+	if (of_property_read_string_index(of_node, "ois,name", 0, &name))
+		CAM_DBG(CAM_OIS, "ois,name absent");
+	else
+		strscpy(o_ctrl->ois_name, name, sizeof(o_ctrl->ois_name));
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 int cam_ois_driver_soc_init(struct cam_ois_ctrl_t *o_ctrl)
 {
 	int                             rc = 0;
@@ -117,6 +174,10 @@ int cam_ois_driver_soc_init(struct cam_ois_ctrl_t *o_ctrl)
 	rc = cam_ois_get_dt_data(o_ctrl);
 	if (rc < 0)
 		CAM_DBG(CAM_OIS, "failed: ois get dt data rc %d", rc);
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	cam_ois_parse_topology(o_ctrl, of_node);
+#endif
 
 	return rc;
 }

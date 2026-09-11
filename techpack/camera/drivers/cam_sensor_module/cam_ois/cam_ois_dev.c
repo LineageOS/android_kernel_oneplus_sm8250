@@ -9,6 +9,33 @@
 #include "cam_ois_core.h"
 #include "cam_debug_util.h"
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+#include "onsemi_fw/fw_download_interface.h"
+
+/* OIS enable register of the OnSemi controllers. */
+#define CAM_OIS_ONSEMI_ENABLE_REG	0xf012
+#endif
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+static void cam_ois_init_vendor_state(struct cam_ois_ctrl_t *o_ctrl)
+{
+	mutex_init(&o_ctrl->ois_read_mutex);
+	mutex_init(&o_ctrl->ois_hall_data_mutex);
+	mutex_init(&o_ctrl->ois_poll_thread_mutex);
+	mutex_init(&o_ctrl->ois_power_down_mutex);
+	mutex_init(&o_ctrl->do_ioctl_ois);
+	o_ctrl->ois_power_down_thread_state =
+		CAM_OIS_POWER_DOWN_THREAD_STOPPED;
+	o_ctrl->ois_power_state = CAM_OIS_POWER_OFF;
+	o_ctrl->ois_power_down_thread_exit = false;
+	o_ctrl->ois_download_fw_done = CAM_OIS_FW_NOT_DOWNLOAD;
+	o_ctrl->ois_fd_have_close_state = CAM_OIS_IS_OPEN;
+	o_ctrl->ois_poll_thread_control_cmd = CAM_OIS_STOP_POLL_THREAD;
+}
+#else
+static inline void cam_ois_init_vendor_state(struct cam_ois_ctrl_t *o_ctrl) { }
+#endif
+
 static long cam_ois_subdev_ioctl(struct v4l2_subdev *sd,
 	unsigned int cmd, void *arg)
 {
@@ -19,6 +46,11 @@ static long cam_ois_subdev_ioctl(struct v4l2_subdev *sd,
 	case VIDIOC_CAM_CONTROL:
 		rc = cam_ois_driver_cmd(o_ctrl, arg);
 		break;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	case VIDIOC_CAM_FTM_POWNER_UP:
+		rc = cam_ois_start_fw_download(o_ctrl);
+		break;
+#endif
 	default:
 		rc = -ENOIOCTLCMD;
 		break;
@@ -64,8 +96,28 @@ static int cam_ois_subdev_close(struct v4l2_subdev *sd,
 	}
 	o_ctrl->open_cnt--;
 	CAM_DBG(CAM_OIS, "OIS open count %d", o_ctrl->open_cnt);
-	if (o_ctrl->open_cnt == 0)
+	if (o_ctrl->open_cnt == 0) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+		if (o_ctrl->cam_ois_download_fw_in_advance) {
+			/*
+			 * The controller stays powered past this close, so
+			 * stop it driving the lens before the last user
+			 * goes away.
+			 */
+			mutex_lock(&o_ctrl->ois_power_down_mutex);
+			if (o_ctrl->ois_power_state == CAM_OIS_POWER_ON)
+				RamWrite32A_oneplus(o_ctrl,
+					CAM_OIS_ONSEMI_ENABLE_REG, 0);
+			mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+			mutex_lock(&o_ctrl->do_ioctl_ois);
+			o_ctrl->ois_fd_have_close_state =
+				CAM_OIS_IS_DOING_CLOSE;
+			mutex_unlock(&o_ctrl->do_ioctl_ois);
+		}
+#endif
 		cam_ois_shutdown(o_ctrl);
+	}
 	mutex_unlock(&(o_ctrl->ois_mutex));
 
 	return 0;
@@ -214,6 +266,7 @@ static int cam_ois_i2c_driver_probe(struct i2c_client *client,
 	}
 
 	o_ctrl->soc_info.soc_private = soc_private;
+	cam_ois_init_vendor_state(o_ctrl);
 	rc = cam_ois_driver_soc_init(o_ctrl);
 	if (rc) {
 		CAM_ERR(CAM_OIS, "failed: cam_sensor_parse_dt rc %d", rc);
@@ -259,6 +312,15 @@ static int cam_ois_i2c_driver_remove(struct i2c_client *client)
 	mutex_lock(&(o_ctrl->ois_mutex));
 	cam_ois_shutdown(o_ctrl);
 	mutex_unlock(&(o_ctrl->ois_mutex));
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * cam_ois_shutdown() only schedules the power down; everything
+	 * below frees the structures that thread still reads.
+	 */
+	cam_ois_flush_power_down(o_ctrl);
+	kfifo_free(&o_ctrl->ois_hall_data_fifo);
+	kfifo_free(&o_ctrl->ois_hall_data_fifoV2);
+#endif
 	cam_unregister_subdev(&(o_ctrl->v4l2_dev_str));
 
 	soc_private =
@@ -309,6 +371,7 @@ static int32_t cam_ois_platform_driver_probe(
 	INIT_LIST_HEAD(&(o_ctrl->i2c_calib_data.list_head));
 	INIT_LIST_HEAD(&(o_ctrl->i2c_mode_data.list_head));
 	mutex_init(&(o_ctrl->ois_mutex));
+	cam_ois_init_vendor_state(o_ctrl);
 	rc = cam_ois_driver_soc_init(o_ctrl);
 	if (rc) {
 		CAM_ERR(CAM_OIS, "failed: soc init rc %d", rc);
@@ -329,6 +392,27 @@ static int32_t cam_ois_platform_driver_probe(
 	platform_set_drvdata(pdev, o_ctrl);
 	o_ctrl->cam_ois_state = CAM_OIS_INIT;
 	o_ctrl->open_cnt = 0;
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	rc = kfifo_alloc(&o_ctrl->ois_hall_data_fifo,
+			 SAMPLE_COUNT_IN_DRIVER * SAMPLE_SIZE_IN_DRIVER,
+			 GFP_KERNEL);
+	if (rc) {
+		CAM_ERR(CAM_OIS, "failed to allocate the hall data FIFO");
+		goto unreg_subdev;
+	}
+
+	rc = kfifo_alloc(&o_ctrl->ois_hall_data_fifoV2,
+			 SAMPLE_COUNT_IN_DRIVER * SAMPLE_SIZE_IN_DRIVER,
+			 GFP_KERNEL);
+	if (rc) {
+		CAM_ERR(CAM_OIS, "failed to allocate the hall data FIFO");
+		kfifo_free(&o_ctrl->ois_hall_data_fifo);
+		goto unreg_subdev;
+	}
+
+	InitOISResource(o_ctrl);
+#endif
 
 	return rc;
 unreg_subdev:
@@ -364,6 +448,15 @@ static int cam_ois_platform_driver_remove(struct platform_device *pdev)
 	mutex_lock(&(o_ctrl->ois_mutex));
 	cam_ois_shutdown(o_ctrl);
 	mutex_unlock(&(o_ctrl->ois_mutex));
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * cam_ois_shutdown() only schedules the power down; everything
+	 * below frees the structures that thread still reads.
+	 */
+	cam_ois_flush_power_down(o_ctrl);
+	kfifo_free(&o_ctrl->ois_hall_data_fifo);
+	kfifo_free(&o_ctrl->ois_hall_data_fifoV2);
+#endif
 	cam_unregister_subdev(&(o_ctrl->v4l2_dev_str));
 
 	soc_private =

@@ -15,36 +15,236 @@
 #include "cam_res_mgr_api.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
+#include "cam_trace_marker.h"
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+#include <linux/kthread.h>
+
+#include "onsemi_fw/fw_download_interface.h"
+#endif
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+static int cam_ois_power_up(struct cam_ois_ctrl_t *o_ctrl);
+static int cam_ois_power_down(struct cam_ois_ctrl_t *o_ctrl);
+static int cam_ois_power_down_locked(struct cam_ois_ctrl_t *o_ctrl);
+
+/* Granularity at which the deferred power down checks for cancellation. */
+#define OIS_POWER_DOWN_POLL_MS		50
+
+/*
+ * The camera HAL opens and closes the OIS subdevice around every still
+ * capture.  Powering the controller down as soon as it closes means the
+ * firmware is downloaded again for the next capture, which takes long
+ * enough to be visible as shutter lag, so the power down is deferred and
+ * abandoned if the subdevice is reopened inside the window.
+ */
+static int cam_ois_power_down_thread(void *arg)
+{
+	struct cam_ois_ctrl_t *o_ctrl = arg;
+	struct cam_ois_soc_private *soc_private = o_ctrl->soc_info.soc_private;
+	struct cam_sensor_power_ctrl_t *power_info = &soc_private->power_info;
+	int rc = 0;
+	int i;
+
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	o_ctrl->ois_power_down_thread_state =
+		CAM_OIS_POWER_DOWN_THREAD_RUNNING;
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+	for (i = 0; i < OIS_POWER_DOWN_DELAY / OIS_POWER_DOWN_POLL_MS; i++) {
+		msleep(OIS_POWER_DOWN_POLL_MS);
+
+		mutex_lock(&o_ctrl->ois_power_down_mutex);
+		if (o_ctrl->ois_power_down_thread_exit) {
+			mutex_unlock(&o_ctrl->ois_power_down_mutex);
+			break;
+		}
+		mutex_unlock(&o_ctrl->ois_power_down_mutex);
+	}
+
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	if (o_ctrl->ois_power_down_thread_exit ||
+		o_ctrl->ois_power_state != CAM_OIS_POWER_ON) {
+		CAM_DBG(CAM_OIS, "ois type=%d, power down abandoned",
+			o_ctrl->ois_type);
+		goto out;
+	}
+
+	rc = cam_ois_power_down(o_ctrl);
+	if (rc) {
+		CAM_ERR(CAM_OIS, "ois type=%d, power down failed: %d",
+			o_ctrl->ois_type, rc);
+		goto out;
+	}
+
+	kfree(power_info->power_setting);
+	kfree(power_info->power_down_setting);
+	power_info->power_setting = NULL;
+	power_info->power_down_setting = NULL;
+	power_info->power_setting_size = 0;
+	power_info->power_down_setting_size = 0;
+
+	if (o_ctrl->cam_ois_download_fw_in_advance) {
+		mutex_lock(&o_ctrl->do_ioctl_ois);
+		o_ctrl->ois_downloadfw_thread = NULL;
+		o_ctrl->ois_download_fw_done = CAM_OIS_FW_NOT_DOWNLOAD;
+		o_ctrl->ois_fd_have_close_state = CAM_OIS_IS_CLOSE;
+		mutex_unlock(&o_ctrl->do_ioctl_ois);
+	}
+
+	o_ctrl->ois_power_state = CAM_OIS_POWER_OFF;
+out:
+	o_ctrl->ois_power_down_thread_state =
+		CAM_OIS_POWER_DOWN_THREAD_STOPPED;
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+	return rc;
+}
+
+/*
+ * False once the subdevice has begun closing.  The controller stays
+ * powered for a while past the close, so an ioctl that races it has to
+ * be ignored rather than acted on.  Only the deferred download keeps the
+ * controller alive across a close, so this is always true otherwise.
+ */
+static bool cam_ois_node_is_open(struct cam_ois_ctrl_t *o_ctrl)
+{
+	bool open;
+
+	if (!o_ctrl->cam_ois_download_fw_in_advance)
+		return true;
+
+	mutex_lock(&o_ctrl->do_ioctl_ois);
+	open = o_ctrl->ois_fd_have_close_state == CAM_OIS_IS_OPEN;
+	mutex_unlock(&o_ctrl->do_ioctl_ois);
+
+	return open;
+}
+
+/* Start the deferred power down, unless one is already pending. */
+static void cam_ois_schedule_power_down(struct cam_ois_ctrl_t *o_ctrl)
+{
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	if (o_ctrl->ois_power_state == CAM_OIS_POWER_ON &&
+		o_ctrl->ois_power_down_thread_state ==
+			CAM_OIS_POWER_DOWN_THREAD_STOPPED) {
+		struct task_struct *thread;
+
+		o_ctrl->ois_power_down_thread_exit = false;
+		thread = kthread_run(cam_ois_power_down_thread, o_ctrl,
+				     "ois_power_down_thread");
+		if (IS_ERR(thread)) {
+			CAM_ERR(CAM_OIS,
+				"failed to start the OIS power down: %ld",
+				PTR_ERR(thread));
+			mutex_unlock(&o_ctrl->ois_power_down_mutex);
+			/* Nothing else will do it; power down now instead. */
+			cam_ois_power_down_locked(o_ctrl);
+			return;
+		}
+	} else {
+		CAM_DBG(CAM_OIS,
+			"ois type=%d, power state %d thread state %d",
+			o_ctrl->ois_type, o_ctrl->ois_power_state,
+			o_ctrl->ois_power_down_thread_state);
+	}
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+}
+
+/* Power the controller down now, and record that it is down. */
+static int cam_ois_power_down_locked(struct cam_ois_ctrl_t *o_ctrl)
+{
+	int rc;
+
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	rc = cam_ois_power_down(o_ctrl);
+	if (rc)
+		CAM_ERR(CAM_OIS, "ois type=%d, power down failed: %d",
+			o_ctrl->ois_type, rc);
+	else
+		o_ctrl->ois_power_state = CAM_OIS_POWER_OFF;
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+	return rc;
+}
+
+/* Power the controller up, cancelling any deferred power down. */
+static int cam_ois_power_up_locked(struct cam_ois_ctrl_t *o_ctrl)
+{
+	int rc = 0;
+
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	o_ctrl->ois_power_down_thread_exit = true;
+	if (o_ctrl->ois_power_state == CAM_OIS_POWER_OFF) {
+		rc = cam_ois_power_up(o_ctrl);
+		if (!rc)
+			o_ctrl->ois_power_state = CAM_OIS_POWER_ON;
+		else
+			CAM_ERR(CAM_OIS, "ois type=%d, power up failed: %d",
+				o_ctrl->ois_type, rc);
+	}
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+	return rc;
+}
+#else
+static inline bool cam_ois_node_is_open(struct cam_ois_ctrl_t *o_ctrl)
+{
+	return true;
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The OnSemi controllers need their digital and I/O rails as well as the
+ * actuator rail, and the controller only answers once the digital rail
+ * has settled.  The Qualcomm default drives VAF alone.
+ */
+static const struct cam_sensor_power_setting cam_ois_default_power_up[] = {
+	{ .seq_type = SENSOR_VIO,  .seq_val = CAM_VIO,  .config_val = 1, },
+	{ .seq_type = SENSOR_VAF,  .seq_val = CAM_VAF,  .config_val = 1, },
+	{ .seq_type = SENSOR_VDIG, .seq_val = CAM_VDIG, .config_val = 1,
+	  .delay = 10, },
+};
+
+static const struct cam_sensor_power_setting cam_ois_default_power_down[] = {
+	{ .seq_type = SENSOR_VDIG, .seq_val = CAM_VDIG, .config_val = 0, },
+	{ .seq_type = SENSOR_VIO,  .seq_val = CAM_VIO,  .config_val = 0, },
+	{ .seq_type = SENSOR_VAF,  .seq_val = CAM_VAF,  .config_val = 0, },
+};
+#else
+static const struct cam_sensor_power_setting cam_ois_default_power_up[] = {
+	{ .seq_type = SENSOR_VAF, .seq_val = CAM_VAF, .config_val = 1,
+	  .delay = 2, },
+};
+
+static const struct cam_sensor_power_setting cam_ois_default_power_down[] = {
+	{ .seq_type = SENSOR_VAF, .seq_val = CAM_VAF, .config_val = 0, },
+};
+#endif
 
 int32_t cam_ois_construct_default_power_setting(
 	struct cam_sensor_power_ctrl_t *power_info)
 {
 	int rc = 0;
 
-	power_info->power_setting_size = 1;
 	power_info->power_setting =
-		kzalloc(sizeof(struct cam_sensor_power_setting),
-			GFP_KERNEL);
+		kmemdup(cam_ois_default_power_up,
+			sizeof(cam_ois_default_power_up), GFP_KERNEL);
 	if (!power_info->power_setting)
 		return -ENOMEM;
+	power_info->power_setting_size =
+		ARRAY_SIZE(cam_ois_default_power_up);
 
-	power_info->power_setting[0].seq_type = SENSOR_VAF;
-	power_info->power_setting[0].seq_val = CAM_VAF;
-	power_info->power_setting[0].config_val = 1;
-	power_info->power_setting[0].delay = 2;
-
-	power_info->power_down_setting_size = 1;
 	power_info->power_down_setting =
-		kzalloc(sizeof(struct cam_sensor_power_setting),
-			GFP_KERNEL);
+		kmemdup(cam_ois_default_power_down,
+			sizeof(cam_ois_default_power_down), GFP_KERNEL);
 	if (!power_info->power_down_setting) {
 		rc = -ENOMEM;
 		goto free_power_settings;
 	}
-
-	power_info->power_down_setting[0].seq_type = SENSOR_VAF;
-	power_info->power_down_setting[0].seq_val = CAM_VAF;
-	power_info->power_down_setting[0].config_val = 0;
+	power_info->power_down_setting_size =
+		ARRAY_SIZE(cam_ois_default_power_down);
 
 	return rc;
 
@@ -160,6 +360,10 @@ static int cam_ois_power_up(struct cam_ois_ctrl_t *o_ctrl)
 	if (rc)
 		CAM_ERR(CAM_OIS, "cci_init failed: rc: %d", rc);
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+	InitOIS(o_ctrl);
+#endif
+
 	return rc;
 }
 
@@ -191,6 +395,10 @@ static int cam_ois_power_down(struct cam_ois_ctrl_t *o_ctrl)
 		CAM_ERR(CAM_OIS, "failed: power_info %pK", power_info);
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	DeinitOIS(o_ctrl);
+#endif
 
 	rc = cam_sensor_util_power_down(power_info, soc_info);
 	if (rc) {
@@ -412,6 +620,54 @@ release_firmware:
 	return rc;
 }
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The OnSemi controllers do not run from the firmware image
+ * cam_ois_fw_download() sends; they are programmed by the vendor
+ * download sequence, which picks its image from the module and actuator
+ * vendors the acquire packet reports.
+ */
+static int cam_ois_download_firmware(struct cam_ois_ctrl_t *o_ctrl)
+{
+	int rc;
+
+	if (!strstr(o_ctrl->ois_name, "lc898"))
+		return cam_ois_fw_download(o_ctrl);
+
+	o_ctrl->ois_module_vendor = (o_ctrl->opcode.pheripheral & 0xFF00) >> 8;
+	o_ctrl->ois_actuator_vendor = o_ctrl->opcode.pheripheral & 0xFF;
+
+	if (!o_ctrl->cam_ois_download_fw_in_advance)
+		return DownloadFW(o_ctrl);
+
+	/*
+	 * The download may already have been done by the thread the
+	 * factory-test power up starts, in which case the controller is
+	 * ready and downloading again would only cost a second of shutter
+	 * lag.
+	 */
+	mutex_lock(&o_ctrl->do_ioctl_ois);
+	if (o_ctrl->ois_download_fw_done == CAM_OIS_FW_DOWNLOAD_DONE) {
+		mutex_unlock(&o_ctrl->do_ioctl_ois);
+		CAM_DBG(CAM_OIS, "OIS firmware already downloaded");
+		return 0;
+	}
+
+	rc = DownloadFW(o_ctrl);
+	o_ctrl->ois_download_fw_done = rc ? CAM_OIS_FW_NOT_DOWNLOAD :
+					    CAM_OIS_FW_DOWNLOAD_DONE;
+	mutex_unlock(&o_ctrl->do_ioctl_ois);
+
+	return rc;
+}
+#else
+static int cam_ois_download_firmware(struct cam_ois_ctrl_t *o_ctrl)
+{
+	return cam_ois_fw_download(o_ctrl);
+}
+#endif
+
+
 /**
  * cam_ois_pkt_parse - Parse csl packet
  * @o_ctrl:     ctrl structure
@@ -535,10 +791,26 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			case CAMERA_SENSOR_CMD_TYPE_PWR_DOWN:
 				CAM_DBG(CAM_OIS,
 					"Received power settings buffer");
+#ifdef CONFIG_ONEPLUS_CAMERA
+				/*
+				 * A deferred power down still owns the
+				 * current sequence; replacing it now would
+				 * free the settings that thread is about to
+				 * apply.
+				 */
+				mutex_lock(&o_ctrl->ois_power_down_mutex);
+				if (o_ctrl->ois_power_state != CAM_OIS_POWER_OFF) {
+					mutex_unlock(&o_ctrl->ois_power_down_mutex);
+					break;
+				}
+#endif
 				rc = cam_sensor_update_power_settings(
 					cmd_buf,
 					total_cmd_buf_in_bytes,
 					power_info, remain_len);
+#ifdef CONFIG_ONEPLUS_CAMERA
+				mutex_unlock(&o_ctrl->ois_power_down_mutex);
+#endif
 				if (rc) {
 					CAM_ERR(CAM_OIS,
 					"Failed: parse power settings");
@@ -598,7 +870,11 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 
 		if (o_ctrl->cam_ois_state != CAM_OIS_CONFIG) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+			rc = cam_ois_power_up_locked(o_ctrl);
+#else
 			rc = cam_ois_power_up(o_ctrl);
+#endif
 			if (rc) {
 				CAM_ERR(CAM_OIS, " OIS Power up failed");
 				cam_mem_put_cpu_buf(dev_config.packet_handle);
@@ -608,7 +884,11 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 
 		if (o_ctrl->ois_fw_flag) {
-			rc = cam_ois_fw_download(o_ctrl);
+			CAM_TRACE_BEGIN("%d_%d_%s Download FW", o_ctrl->cci_num,
+					o_ctrl->cci_i2c_master,
+					o_ctrl->ois_name);
+			rc = cam_ois_download_firmware(o_ctrl);
+			CAM_TRACE_END();
 			if (rc) {
 				CAM_ERR(CAM_OIS, "Failed OIS FW Download");
 				goto pwr_dwn;
@@ -677,6 +957,15 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			cam_mem_put_cpu_buf(dev_config.packet_handle);
 			return rc;
 		}
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+		if (!IsOISReady(o_ctrl))
+			CAM_WARN(CAM_OIS,
+				"OIS is not ready, mode settings may fail");
+
+		o_ctrl->ois_poll_thread_control_cmd = CAM_OIS_START_POLL_THREAD;
+		OISControl(o_ctrl);
+#endif
 
 		rc = cam_ois_apply_settings(o_ctrl, i2c_reg_settings);
 		if (rc < 0) {
@@ -773,24 +1062,141 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 	}
 pwr_dwn:
 	cam_mem_put_cpu_buf(dev_config.packet_handle);
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * Every other transition records the power state, and the deferred
+	 * power down and the next power up both key off it; powering down
+	 * behind its back would leave the controller off but marked on.
+	 */
+	cam_ois_power_down_locked(o_ctrl);
+#else
 	cam_ois_power_down(o_ctrl);
+#endif
 	return rc;
 }
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+/* The controller answers here until an acquire packet describes it. */
+#define CAM_OIS_DEFAULT_SLAVE_ADDR	0x7c
+#define CAM_OIS_DEFAULT_RETRIES		3
+
+static int cam_ois_download_fw_thread(void *arg)
+{
+	struct cam_ois_ctrl_t *o_ctrl = arg;
+	int rc = 0;
+
+	mutex_lock(&o_ctrl->ois_mutex);
+	o_ctrl->io_master_info.cci_client->sid =
+		CAM_OIS_DEFAULT_SLAVE_ADDR >> 1;
+	o_ctrl->io_master_info.cci_client->i2c_freq_mode = I2C_FAST_PLUS_MODE;
+	o_ctrl->io_master_info.cci_client->retries = CAM_OIS_DEFAULT_RETRIES;
+	o_ctrl->io_master_info.cci_client->id_map = 0;
+
+	if (o_ctrl->cam_ois_state != CAM_OIS_CONFIG) {
+		rc = cam_ois_power_up_locked(o_ctrl);
+		if (rc) {
+			mutex_unlock(&o_ctrl->ois_mutex);
+			return rc;
+		}
+		o_ctrl->cam_ois_state = CAM_OIS_CONFIG;
+	}
+	mutex_unlock(&o_ctrl->ois_mutex);
+
+	return cam_ois_download_firmware(o_ctrl);
+}
+
+/*
+ * Download the firmware before the camera HAL asks for it, so that the
+ * first still capture of a session does not wait for it.  If the
+ * controller is still powered from a previous capture there is nothing
+ * to do beyond cancelling the deferred power down.
+ */
+int cam_ois_start_fw_download(struct cam_ois_ctrl_t *o_ctrl)
+{
+	int rc;
+
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	if (o_ctrl->ois_power_state == CAM_OIS_POWER_ON) {
+		o_ctrl->ois_power_down_thread_exit = true;
+		mutex_unlock(&o_ctrl->ois_power_down_mutex);
+		CAM_DBG(CAM_OIS, "OIS is already powered, keeping it up");
+		return 0;
+	}
+
+	if (o_ctrl->ois_downloadfw_thread) {
+		mutex_unlock(&o_ctrl->ois_power_down_mutex);
+		CAM_DBG(CAM_OIS, "OIS firmware download is already running");
+		return 0;
+	}
+
+	/*
+	 * Spawned under the same lock as the test above: two callers that
+	 * both saw the controller powered off would otherwise both start a
+	 * download, and the second would overwrite the first's thread.
+	 */
+	o_ctrl->ois_downloadfw_thread =
+		kthread_run(cam_ois_download_fw_thread, o_ctrl, "%s",
+			    o_ctrl->ois_name);
+	if (IS_ERR(o_ctrl->ois_downloadfw_thread)) {
+		rc = PTR_ERR(o_ctrl->ois_downloadfw_thread);
+		o_ctrl->ois_downloadfw_thread = NULL;
+		mutex_unlock(&o_ctrl->ois_power_down_mutex);
+		CAM_ERR(CAM_OIS, "failed to start firmware download: %d", rc);
+		return rc;
+	}
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+	mutex_lock(&o_ctrl->do_ioctl_ois);
+	o_ctrl->ois_fd_have_close_state = CAM_OIS_IS_OPEN;
+	mutex_unlock(&o_ctrl->do_ioctl_ois);
+
+	return 0;
+}
+
+/*
+ * Stop a deferred power down and make sure the controller is off, for a
+ * caller that is about to free o_ctrl.
+ */
+void cam_ois_flush_power_down(struct cam_ois_ctrl_t *o_ctrl)
+{
+	mutex_lock(&o_ctrl->ois_power_down_mutex);
+	o_ctrl->ois_power_down_thread_exit = true;
+	mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+	while (READ_ONCE(o_ctrl->ois_power_down_thread_state) !=
+		CAM_OIS_POWER_DOWN_THREAD_STOPPED)
+		msleep(OIS_POWER_DOWN_POLL_MS);
+
+	if (o_ctrl->ois_power_state == CAM_OIS_POWER_ON)
+		cam_ois_power_down_locked(o_ctrl);
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
 
 void cam_ois_shutdown(struct cam_ois_ctrl_t *o_ctrl)
 {
 	int rc = 0;
+#ifndef CONFIG_ONEPLUS_CAMERA
 	struct cam_ois_soc_private *soc_private =
 		(struct cam_ois_soc_private *)o_ctrl->soc_info.soc_private;
 	struct cam_sensor_power_ctrl_t *power_info = &soc_private->power_info;
+#endif
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	o_ctrl->ois_poll_thread_control_cmd = CAM_OIS_STOP_POLL_THREAD;
+	OISControl(o_ctrl);
+#endif
 
 	if (o_ctrl->cam_ois_state == CAM_OIS_INIT)
 		return;
 
 	if (o_ctrl->cam_ois_state >= CAM_OIS_CONFIG) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+		cam_ois_schedule_power_down(o_ctrl);
+#else
 		rc = cam_ois_power_down(o_ctrl);
 		if (rc < 0)
 			CAM_ERR(CAM_OIS, "OIS Power down failed");
+#endif
 		o_ctrl->cam_ois_state = CAM_OIS_ACQUIRE;
 	}
 
@@ -812,12 +1218,15 @@ void cam_ois_shutdown(struct cam_ois_ctrl_t *o_ctrl)
 	if (o_ctrl->i2c_init_data.is_settings_valid == 1)
 		delete_request(&o_ctrl->i2c_init_data);
 
+#ifndef CONFIG_ONEPLUS_CAMERA
+	/* The deferred power down owns these until it has run. */
 	kfree(power_info->power_setting);
 	kfree(power_info->power_down_setting);
 	power_info->power_setting = NULL;
 	power_info->power_down_setting = NULL;
 	power_info->power_down_setting_size = 0;
 	power_info->power_setting_size = 0;
+#endif
 
 	o_ctrl->cam_ois_state = CAM_OIS_INIT;
 }
@@ -834,8 +1243,10 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 	int                              rc = 0;
 	struct cam_ois_query_cap_t       ois_cap = {0};
 	struct cam_control              *cmd = (struct cam_control *)arg;
+#ifndef CONFIG_ONEPLUS_CAMERA
 	struct cam_ois_soc_private      *soc_private = NULL;
 	struct cam_sensor_power_ctrl_t  *power_info = NULL;
+#endif
 
 	if (!o_ctrl || !cmd) {
 		CAM_ERR(CAM_OIS, "Invalid arguments");
@@ -848,9 +1259,11 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		return -EINVAL;
 	}
 
+#ifndef CONFIG_ONEPLUS_CAMERA
 	soc_private =
 		(struct cam_ois_soc_private *)o_ctrl->soc_info.soc_private;
 	power_info = &soc_private->power_info;
+#endif
 
 	mutex_lock(&(o_ctrl->ois_mutex));
 	switch (cmd->op_code) {
@@ -867,6 +1280,18 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		CAM_DBG(CAM_OIS, "ois_cap: ID: %d", ois_cap.slot_info);
 		break;
 	case CAM_ACQUIRE_DEV:
+#ifdef CONFIG_ONEPLUS_CAMERA
+		if (o_ctrl->cam_ois_download_fw_in_advance) {
+			mutex_lock(&o_ctrl->ois_power_down_mutex);
+			if (o_ctrl->ois_power_state == CAM_OIS_POWER_ON)
+				o_ctrl->ois_power_down_thread_exit = true;
+			mutex_unlock(&o_ctrl->ois_power_down_mutex);
+
+			mutex_lock(&o_ctrl->do_ioctl_ois);
+			o_ctrl->ois_fd_have_close_state = CAM_OIS_IS_OPEN;
+			mutex_unlock(&o_ctrl->do_ioctl_ois);
+		}
+#endif
 		rc = cam_ois_get_dev_handle(o_ctrl, arg);
 		if (rc) {
 			CAM_ERR(CAM_OIS, "Failed to acquire dev");
@@ -886,6 +1311,11 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		o_ctrl->cam_ois_state = CAM_OIS_START;
 		break;
 	case CAM_CONFIG_DEV:
+		if (!cam_ois_node_is_open(o_ctrl)) {
+			CAM_DBG(CAM_OIS, "OIS subdevice is closing");
+			break;
+		}
+
 		rc = cam_ois_pkt_parse(o_ctrl, arg);
 		if (rc) {
 			CAM_ERR(CAM_OIS, "Failed in ois pkt Parsing");
@@ -893,6 +1323,11 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 		break;
 	case CAM_RELEASE_DEV:
+		if (!cam_ois_node_is_open(o_ctrl)) {
+			CAM_DBG(CAM_OIS, "OIS subdevice is already released");
+			goto release_mutex;
+		}
+
 		if (o_ctrl->cam_ois_state == CAM_OIS_START) {
 			rc = -EINVAL;
 			CAM_WARN(CAM_OIS,
@@ -901,11 +1336,18 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 
 		if (o_ctrl->cam_ois_state == CAM_OIS_CONFIG) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+			o_ctrl->ois_poll_thread_control_cmd =
+				CAM_OIS_STOP_POLL_THREAD;
+			OISControl(o_ctrl);
+			cam_ois_schedule_power_down(o_ctrl);
+#else
 			rc = cam_ois_power_down(o_ctrl);
 			if (rc < 0) {
 				CAM_ERR(CAM_OIS, "OIS Power down failed");
 				goto release_mutex;
 			}
+#endif
 		}
 
 		if (o_ctrl->bridge_intf.device_hdl == -1) {
@@ -923,12 +1365,15 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		o_ctrl->bridge_intf.session_hdl = -1;
 		o_ctrl->cam_ois_state = CAM_OIS_INIT;
 
+#ifndef CONFIG_ONEPLUS_CAMERA
+		/* The deferred power down owns these until it has run. */
 		kfree(power_info->power_setting);
 		kfree(power_info->power_down_setting);
 		power_info->power_setting = NULL;
 		power_info->power_down_setting = NULL;
 		power_info->power_down_setting_size = 0;
 		power_info->power_setting_size = 0;
+#endif
 
 		if (o_ctrl->i2c_mode_data.is_settings_valid == 1)
 			delete_request(&o_ctrl->i2c_mode_data);
@@ -941,6 +1386,11 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 
 		break;
 	case CAM_STOP_DEV:
+		if (!cam_ois_node_is_open(o_ctrl)) {
+			CAM_DBG(CAM_OIS, "OIS subdevice is already stopped");
+			break;
+		}
+
 		if (o_ctrl->cam_ois_state != CAM_OIS_START) {
 			rc = -EINVAL;
 			CAM_WARN(CAM_OIS,
@@ -949,6 +1399,28 @@ int cam_ois_driver_cmd(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		}
 		o_ctrl->cam_ois_state = CAM_OIS_CONFIG;
 		break;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	case CAM_GET_OIS_EIS_HALL:
+		if (o_ctrl->cam_ois_state != CAM_OIS_START &&
+			o_ctrl->cam_ois_state != CAM_OIS_CONFIG) {
+			CAM_DBG(CAM_OIS, "OIS in wrong state %d",
+				o_ctrl->cam_ois_state);
+			break;
+		}
+
+		switch (cmd->reserved) {
+		case GET_HALL_DATA_VERSION_V2:
+			ReadOISHALLDataV2(o_ctrl, u64_to_user_ptr(cmd->handle));
+			break;
+		case GET_HALL_DATA_VERSION_V3:
+			ReadOISHALLDataV3(o_ctrl, u64_to_user_ptr(cmd->handle));
+			break;
+		default:
+			ReadOISHALLData(o_ctrl, u64_to_user_ptr(cmd->handle));
+			break;
+		}
+		break;
+#endif
 	default:
 		CAM_ERR(CAM_OIS, "invalid opcode");
 		goto release_mutex;

@@ -22,6 +22,10 @@ int32_t cam_ois_construct_default_power_setting(
 
 
 int cam_ois_driver_cmd(struct cam_ois_ctrl_t *e_ctrl, void *arg);
+#ifdef CONFIG_ONEPLUS_CAMERA
+int cam_ois_start_fw_download(struct cam_ois_ctrl_t *o_ctrl);
+void cam_ois_flush_power_down(struct cam_ois_ctrl_t *o_ctrl);
+#endif
 
 /**
  * @o_ctrl: OIS ctrl structure
