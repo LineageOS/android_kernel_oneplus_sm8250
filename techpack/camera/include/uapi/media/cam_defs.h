@@ -21,7 +21,45 @@
 #define CAM_RELEASE_DEV                         (CAM_COMMON_OPCODE_BASE + 0x6)
 #define CAM_SD_SHUTDOWN                         (CAM_COMMON_OPCODE_BASE + 0x7)
 #define CAM_FLUSH_REQ                           (CAM_COMMON_OPCODE_BASE + 0x8)
+
+/*
+ * Define __ONEPLUS_CAMERA_ABI__ before including this header to select
+ * the OnePlus vendor camera ABI, which reserves part of the common
+ * opcode range and so renumbers everything derived from
+ * CAM_COMMON_OPCODE_MAX.  Userspace has to select it explicitly to match
+ * a kernel built for it.
+ */
+#ifdef __KERNEL__
+#ifdef CONFIG_ONEPLUS_CAMERA
+#define __ONEPLUS_CAMERA_ABI__
+#endif
+#endif
+
+#ifdef __ONEPLUS_CAMERA_ABI__
+/*
+ * The OnePlus SM8250 camera HAL is built against a vendor ABI which
+ * reserves CAM_COMMON_OPCODE_BASE + 0x9 .. + 0x13 for OEM operations.
+ * Every opcode derived from CAM_COMMON_OPCODE_MAX - all of cam_req_mgr.h
+ * and CAM_SENSOR_PROBE_CMD - therefore shifts by the size of that range,
+ * so the whole reservation has to be described here and not only the one
+ * operation the driver implements.
+ */
+#define CAM_GET_FUSE_ID                         (CAM_COMMON_OPCODE_BASE + 0x9)
+#define CAM_GET_OIS_GYRO_OFFSET                 (CAM_COMMON_OPCODE_BASE + 0xA)
+#define CAM_GET_OIS_HALL_POSITION               (CAM_COMMON_OPCODE_BASE + 0xB)
+#define CAM_OIS_GYRO_OFFSET_CALIBRATION         (CAM_COMMON_OPCODE_BASE + 0xC)
+/* The only reserved operation implemented by this driver. */
+#define CAM_GET_OIS_EIS_HALL                    (CAM_COMMON_OPCODE_BASE + 0xD)
+#define CAM_SET_GYRO_POWER_STATUS               (CAM_COMMON_OPCODE_BASE + 0xE)
+#define CAM_GET_GYRO_NOISE                      (CAM_COMMON_OPCODE_BASE + 0xF)
+#define CAM_WRITE_CALIBRATION_DATA              (CAM_COMMON_OPCODE_BASE + 0x10)
+#define CAM_CHECK_CALIBRATION_DATA              (CAM_COMMON_OPCODE_BASE + 0x11)
+#define CAM_WRITE_AE_SYNC_DATA                  (CAM_COMMON_OPCODE_BASE + 0x12)
+#define CAM_GET_GYRO_ENERGY                     (CAM_COMMON_OPCODE_BASE + 0x13)
+#define CAM_COMMON_OPCODE_MAX                   (CAM_COMMON_OPCODE_BASE + 0x14)
+#else
 #define CAM_COMMON_OPCODE_MAX                   (CAM_COMMON_OPCODE_BASE + 0x9)
+#endif
 
 #define CAM_COMMON_OPCODE_BASE_v2           0x150
 #define CAM_ACQUIRE_HW                      (CAM_COMMON_OPCODE_BASE_v2 + 0x1)
@@ -75,6 +113,26 @@ enum flush_type_t {
 	CAM_FLUSH_TYPE_MAX
 };
 
+#ifdef __ONEPLUS_CAMERA_ABI__
+#define HALL_MAX_NUMBER 12
+
+/**
+ * struct ois_hall_type - OIS hall sample block returned to userspace
+ *
+ * @dataNum   : number of valid entries in @mdata
+ * @mdata     : packed hall samples
+ * @timeStamp : QTimer tick count of the most recent sample
+ *
+ * Payload of CAM_GET_OIS_EIS_HALL; the field names are part of the
+ * OnePlus camera HAL ABI.
+ */
+struct ois_hall_type {
+	__u32 dataNum;
+	__u32 mdata[HALL_MAX_NUMBER];
+	__u32 timeStamp;
+};
+#endif
+
 /**
  * struct cam_control - Structure used by ioctl control for camera
  *
@@ -95,6 +153,12 @@ struct cam_control {
 /* camera IOCTL */
 #define VIDIOC_CAM_CONTROL \
 	_IOWR('V', BASE_VIDIOC_PRIVATE, struct cam_control)
+
+#ifdef __ONEPLUS_CAMERA_ABI__
+/* Factory-test power control, dispatched by the sensor and OIS subdevs. */
+#define VIDIOC_CAM_FTM_POWNER_UP                0
+#define VIDIOC_CAM_FTM_POWNER_DOWN              1
+#endif
 
 /**
  * struct cam_hw_version - Structure for HW version of camera devices
