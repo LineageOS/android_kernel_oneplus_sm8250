@@ -333,6 +333,21 @@ struct cam_camera_slave_info {
 };
 
 #ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * Settling time before a setting list is replayed after CCI reported
+ * that the hardware is resetting.  The OnePlus sensor, actuator, flash
+ * and OIS modules do not answer again within the stock delay, so the
+ * retry NACKs and forces another reset.
+ */
+#define CAM_SENSOR_CCI_RESET_DELAY_US	5000
+#else
+#define CAM_SENSOR_CCI_RESET_DELAY_US	1000
+#endif
+
+#define CAM_SENSOR_CCI_RESET_DELAY_MAX_US	\
+	(CAM_SENSOR_CCI_RESET_DELAY_US + 10)
+
+#ifdef CONFIG_ONEPLUS_CAMERA
 /**
  * struct cam_camera_id_info - OnePlus camera module identification
  *

@@ -620,7 +620,8 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			(o_ctrl->io_master_info.master_type == CCI_MASTER)) {
 			CAM_WARN(CAM_OIS,
 				"CCI HW is restting: Reapplying INIT settings");
-			usleep_range(1000, 1010);
+			usleep_range(CAM_SENSOR_CCI_RESET_DELAY_US,
+					CAM_SENSOR_CCI_RESET_DELAY_MAX_US);
 			rc = cam_ois_apply_settings(o_ctrl,
 				&o_ctrl->i2c_init_data);
 		}

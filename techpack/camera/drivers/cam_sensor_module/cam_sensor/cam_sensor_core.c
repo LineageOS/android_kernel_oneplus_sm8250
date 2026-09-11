@@ -1543,7 +1543,8 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				 */
 				CAM_WARN(CAM_SENSOR,
 					"Reapplying the Init settings due to cci hw reset");
-				usleep_range(1000, 1010);
+				usleep_range(CAM_SENSOR_CCI_RESET_DELAY_US,
+					CAM_SENSOR_CCI_RESET_DELAY_MAX_US);
 				rc = cam_sensor_apply_settings(s_ctrl, 0,
 					pkt_opcode);
 			}
