@@ -5675,8 +5675,10 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 	case CAM_ISP_GENERIC_BLOB_TYPE_BW_CONFIG: {
 		struct cam_isp_bw_config    *bw_config;
 		struct cam_isp_bw_config    *bw_config_u;
+		struct cam_isp_bw_config_internal *bw_config_internal;
 		struct cam_isp_prepare_hw_update_data   *prepare_hw_data;
 		size_t bw_config_size;
+		uint32_t num_rdi;
 
 		CAM_WARN_RATE_LIMIT_CUSTOM(CAM_PERF, 300, 1,
 			"Deprecated Blob TYPE_BW_CONFIG");
@@ -5686,23 +5688,36 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		}
 
 		bw_config_u = (struct cam_isp_bw_config *)blob_data;
+		num_rdi = READ_ONCE(bw_config_u->num_rdi);
 
-		if (bw_config_u->num_rdi > CAM_IFE_RDI_NUM_MAX || !bw_config_u->num_rdi) {
+		if (num_rdi > CAM_IFE_RDI_NUM_MAX || !num_rdi) {
 			CAM_ERR(CAM_ISP, "Invalid num_rdi %u in bw config, ctx_idx: %u",
-				bw_config_u->num_rdi, ife_mgr_ctx->ctx_index);
+				num_rdi, ife_mgr_ctx->ctx_index);
 			return -EINVAL;
 		}
 
-		bw_config_size = sizeof(struct cam_isp_bw_config) + ((bw_config_u->num_rdi-1)*
+		BUILD_BUG_ON(sizeof(struct cam_isp_bw_config) +
+			(CAM_IFE_RDI_NUM_MAX - 1) *
+			sizeof(struct cam_isp_bw_vote) >
+			sizeof(struct cam_isp_bw_config_internal));
+
+		bw_config_size = sizeof(struct cam_isp_bw_config) + ((num_rdi - 1) *
 					sizeof(struct cam_isp_bw_vote));
+
+		if (blob_size < bw_config_size) {
+			CAM_ERR(CAM_ISP,
+				"Invalid blob size %u, num_rdi: %u, expected: %zu",
+				blob_size, num_rdi, bw_config_size);
+			return -EINVAL;
+		}
 
 		rc = cam_common_mem_kdup((void **)&bw_config, bw_config_u, bw_config_size);
 		if (rc) {
 			CAM_ERR(CAM_ISP, "Alloc and copy request bw_config failed");
 			return rc;
 		}
-		if (bw_config_u->num_rdi != bw_config->num_rdi) {
-			CAM_ERR(CAM_ISP, "num_rdi changed,userspace:%d, kernel:%d", bw_config_u->num_rdi,
+		if (num_rdi != bw_config->num_rdi) {
+			CAM_ERR(CAM_ISP, "num_rdi changed,userspace:%d, kernel:%d", num_rdi,
 				bw_config->num_rdi);
 			cam_common_mem_free(bw_config);
 			return -EINVAL;
@@ -5722,18 +5737,6 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 			}
 		}
 
-		if ((bw_config->num_rdi != 0) && (blob_size <
-			(sizeof(struct cam_isp_bw_config) +
-			(bw_config->num_rdi - 1) *
-			sizeof(struct cam_isp_bw_vote)))) {
-			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %lu",
-				blob_size, sizeof(struct cam_isp_bw_config) +
-				(bw_config->num_rdi - 1) *
-				sizeof(struct cam_isp_bw_vote));
-			cam_common_mem_free(bw_config);
-			return -EINVAL;
-		}
-
 		if (!prepare || !prepare->priv ||
 			(bw_config->usage_type >= CAM_IFE_HW_NUM_MAX)) {
 			CAM_ERR(CAM_ISP, "Invalid inputs");
@@ -5744,8 +5747,10 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		prepare_hw_data = (struct cam_isp_prepare_hw_update_data  *)
 			prepare->priv;
 
-		memcpy(&prepare_hw_data->bw_config[bw_config->usage_type],
-			bw_config, sizeof(prepare_hw_data->bw_config[0]));
+		bw_config_internal =
+			&prepare_hw_data->bw_config[bw_config->usage_type];
+		memset(bw_config_internal, 0, sizeof(*bw_config_internal));
+		memcpy(bw_config_internal, bw_config, bw_config_size);
 		prepare_hw_data->bw_config_version = CAM_ISP_BW_CONFIG_V1;
 		prepare_hw_data->bw_config_valid[bw_config->usage_type] = true;
 		cam_common_mem_free(bw_config);
@@ -5756,6 +5761,7 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		struct cam_isp_bw_config_v2    *bw_config;
 		struct cam_isp_bw_config_v2    *bw_config_u;
 		struct cam_isp_prepare_hw_update_data   *prepare_hw_data;
+		uint32_t num_paths;
 
 		if (blob_size < sizeof(struct cam_isp_bw_config_v2)) {
 			CAM_ERR(CAM_ISP, "Invalid blob size %u", blob_size);
@@ -5763,16 +5769,28 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		}
 
 		bw_config_u = (struct cam_isp_bw_config_v2 *)blob_data;
+		num_paths = READ_ONCE(bw_config_u->num_paths);
 
-		if (bw_config_u->num_paths > CAM_ISP_MAX_PER_PATH_VOTES ||
-			!bw_config_u->num_paths) {
+		if (num_paths > CAM_ISP_MAX_PER_PATH_VOTES || !num_paths) {
 			CAM_ERR(CAM_ISP, "Invalid num paths %d ctx_idx: %u",
-				bw_config_u->num_paths, ife_mgr_ctx->ctx_index);
+				num_paths, ife_mgr_ctx->ctx_index);
 			return -EINVAL;
 		}
 
-		bw_config_size = sizeof(struct cam_isp_bw_config_v2) + ((bw_config_u->num_paths-1)*
+		BUILD_BUG_ON(sizeof(struct cam_isp_bw_config_v2) +
+			(CAM_ISP_MAX_PER_PATH_VOTES - 1) *
+			sizeof(struct cam_axi_per_path_bw_vote) >
+			sizeof(struct cam_isp_bw_config_internal_v2));
+
+		bw_config_size = sizeof(struct cam_isp_bw_config_v2) + ((num_paths - 1) *
 					sizeof(struct cam_axi_per_path_bw_vote));
+
+		if (blob_size < bw_config_size) {
+			CAM_ERR(CAM_ISP,
+				"Invalid blob size: %u, num_paths: %u, expected: %zu",
+				blob_size, num_paths, bw_config_size);
+			return -EINVAL;
+		}
 
 		rc = cam_common_mem_kdup((void **)&bw_config, bw_config_u, bw_config_size);
 		if (rc) {
@@ -5780,8 +5798,8 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 			return rc;
 		}
 
-		if (bw_config_u->num_paths != bw_config->num_paths) {
-			CAM_ERR(CAM_ISP, "num_paths changed,userspace:%d, kernel:%d", bw_config_u->num_paths,
+		if (num_paths != bw_config->num_paths) {
+			CAM_ERR(CAM_ISP, "num_paths changed,userspace:%d, kernel:%d", num_paths,
 					bw_config->num_paths);
 			cam_common_mem_free(bw_config);
 			return -EINVAL;
@@ -5803,19 +5821,6 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 			}
 		}
 
-		if ((bw_config->num_paths != 0) && (blob_size <
-			(sizeof(struct cam_isp_bw_config_v2) +
-			(bw_config->num_paths - 1) *
-			sizeof(struct cam_axi_per_path_bw_vote)))) {
-			CAM_ERR(CAM_ISP,
-				"Invalid blob size: %u, num_paths: %u, bw_config size: %lu, per_path_vote size: %lu",
-				blob_size, bw_config->num_paths,
-				sizeof(struct cam_isp_bw_config_v2),
-				sizeof(struct cam_axi_per_path_bw_vote));
-			cam_common_mem_free(bw_config);
-			return -EINVAL;
-		}
-
 		if (!prepare || !prepare->priv ||
 			(bw_config->usage_type >= CAM_IFE_HW_NUM_MAX)) {
 			CAM_ERR(CAM_ISP, "Invalid inputs");
@@ -5829,9 +5834,6 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		memset(&prepare_hw_data->bw_config_v2[bw_config->usage_type],
 			0, sizeof(
 			prepare_hw_data->bw_config_v2[bw_config->usage_type]));
-		bw_config_size = sizeof(struct cam_isp_bw_config_internal_v2) +
-			((bw_config->num_paths - 1) *
-			sizeof(struct cam_axi_per_path_bw_vote));
 		memcpy(&prepare_hw_data->bw_config_v2[bw_config->usage_type],
 			bw_config, bw_config_size);
 
