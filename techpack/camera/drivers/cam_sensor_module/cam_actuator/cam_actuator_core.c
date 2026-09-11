@@ -65,6 +65,16 @@ static int32_t cam_actuator_power_up(struct cam_actuator_ctrl_t *a_ctrl)
 
 	if ((power_info->power_setting == NULL) &&
 		(power_info->power_down_setting == NULL)) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+		/*
+		 * The default sequence drives VAF alone.  OnePlus actuators
+		 * also need the module's digital and I/O rails, which only
+		 * the sequence userspace supplies describes, so powering up
+		 * without one wedges the actuator instead of failing here.
+		 */
+		CAM_ERR(CAM_ACTUATOR, "No actuator power settings supplied");
+		return -EINVAL;
+#else
 		CAM_INFO(CAM_ACTUATOR,
 			"Using default power settings");
 		rc = cam_actuator_construct_default_power_setting(power_info);
@@ -73,6 +83,7 @@ static int32_t cam_actuator_power_up(struct cam_actuator_ctrl_t *a_ctrl)
 				"Construct default actuator power setting failed.");
 			return rc;
 		}
+#endif
 	}
 
 	/* Parse and fill vreg params for power up settings */
@@ -238,6 +249,67 @@ int32_t cam_actuator_slaveInfo_pkt_parser(struct cam_actuator_ctrl_t *a_ctrl,
 	return rc;
 }
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/* Upper bound on the readiness retry, whatever the settings list asks. */
+#define CAM_ACTUATOR_POLL_TIMEOUT_MS	100
+
+/*
+ * An OnePlus actuator answers its readiness poll some milliseconds after
+ * its rails come up, and the camera HAL applies the initialisation list
+ * as soon as it has powered the actuator on.  The poll in that list then
+ * times out, and because the list is applied once and deleted the
+ * actuator is left unconfigured for the rest of the session.
+ *
+ * Remember the poll the list carries, note when it fails, and retry it
+ * once before the next list is applied, by which point the actuator has
+ * answered.
+ */
+static void cam_actuator_save_poll_register(struct cam_actuator_ctrl_t *a_ctrl)
+{
+	struct i2c_settings_list *i2c_list;
+
+	a_ctrl->is_actuator_ready = true;
+	memset(&a_ctrl->poll_register, 0, sizeof(a_ctrl->poll_register));
+
+	list_for_each_entry(i2c_list,
+		&a_ctrl->i2c_data.init_settings.list_head, list) {
+		if (i2c_list->op_code != CAM_SENSOR_I2C_POLL)
+			continue;
+
+		a_ctrl->poll_register = i2c_list->i2c_settings.reg_setting[0];
+		/* The list can ask for far longer than a retry should wait. */
+		a_ctrl->poll_register.delay = CAM_ACTUATOR_POLL_TIMEOUT_MS;
+		a_ctrl->poll_addr_type = i2c_list->i2c_settings.addr_type;
+		a_ctrl->poll_data_type = i2c_list->i2c_settings.data_type;
+	}
+}
+
+static void cam_actuator_wait_ready(struct cam_actuator_ctrl_t *a_ctrl)
+{
+	int rc;
+
+	if (a_ctrl->is_actuator_ready)
+		return;
+	if (!a_ctrl->poll_register.reg_addr && !a_ctrl->poll_register.reg_data)
+		return;
+
+	/* Retried once; a second failure is reported by the settings apply. */
+	a_ctrl->is_actuator_ready = true;
+
+	rc = camera_io_dev_poll(&a_ctrl->io_master_info,
+				a_ctrl->poll_register.reg_addr,
+				a_ctrl->poll_register.reg_data,
+				a_ctrl->poll_register.data_mask,
+				a_ctrl->poll_addr_type,
+				a_ctrl->poll_data_type,
+				a_ctrl->poll_register.delay);
+	if (rc < 0)
+		CAM_ERR(CAM_ACTUATOR, "Actuator readiness poll failed: %d", rc);
+	else
+		CAM_DBG(CAM_ACTUATOR, "Actuator ready");
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 int32_t cam_actuator_apply_settings(struct cam_actuator_ctrl_t *a_ctrl,
 	struct i2c_settings_array *i2c_set)
 {
@@ -259,6 +331,14 @@ int32_t cam_actuator_apply_settings(struct cam_actuator_ctrl_t *a_ctrl,
 		rc = cam_actuator_i2c_modes_util(
 			&(a_ctrl->io_master_info),
 			i2c_list);
+#ifdef CONFIG_ONEPLUS_CAMERA
+		if (i2c_list->op_code == CAM_SENSOR_I2C_POLL &&
+			(rc < 0 || rc == I2C_COMPARE_MISMATCH)) {
+			CAM_WARN(CAM_ACTUATOR,
+				"Actuator not ready yet, will poll again");
+			a_ctrl->is_actuator_ready = false;
+		}
+#endif
 		if (rc < 0) {
 			CAM_ERR(CAM_ACTUATOR,
 				"Failed to apply settings: %d",
@@ -576,6 +656,9 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 		}
 
 		if (a_ctrl->cam_act_state == CAM_ACTUATOR_ACQUIRE) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+			cam_actuator_save_poll_register(a_ctrl);
+#endif
 			rc = cam_actuator_power_up(a_ctrl);
 			if (rc < 0) {
 				CAM_ERR(CAM_ACTUATOR,
@@ -585,6 +668,9 @@ int32_t cam_actuator_i2c_pkt_parse(struct cam_actuator_ctrl_t *a_ctrl,
 			a_ctrl->cam_act_state = CAM_ACTUATOR_CONFIG;
 		}
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+		cam_actuator_wait_ready(a_ctrl);
+#endif
 		rc = cam_actuator_apply_settings(a_ctrl,
 			&a_ctrl->i2c_data.init_settings);
 		if (rc < 0) {
