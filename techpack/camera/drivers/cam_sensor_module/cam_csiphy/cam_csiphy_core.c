@@ -1087,6 +1087,35 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 
 		csiphy_dev->csiphy_cpas_cp_reg_mask[offset] = 0x0;
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+		/*
+		 * The OnePlus camera HAL releases a PHY it never stopped
+		 * when it tears a session down after an error.  Left alone
+		 * the PHY keeps running behind a CPAS vote that nothing
+		 * will ever drop, so the camera subsystem cannot become
+		 * idle and the next session starts on a PHY that is still
+		 * driving lanes.
+		 *
+		 * Only the last user may power the block down: in combo
+		 * mode another sensor can still be streaming on it, and it
+		 * is released through its own device handle.  This runs
+		 * after the secure-mode teardown and with the handle
+		 * resolved, so the state it leaves behind is the one
+		 * CAM_STOP_DEV would have left.
+		 */
+		if (csiphy_dev->csiphy_state == CAM_CSIPHY_START &&
+			csiphy_dev->start_dev_count <= 1) {
+			CAM_WARN(CAM_CSIPHY,
+				"Release without stop, powering the PHY down");
+			if (cam_csiphy_disable_hw(csiphy_dev) < 0)
+				CAM_ERR(CAM_CSIPHY, "Failed to disable PHY");
+			if (cam_cpas_stop(csiphy_dev->cpas_handle) < 0)
+				CAM_ERR(CAM_CSIPHY, "Failed to de-vote CPAS");
+			csiphy_dev->start_dev_count = 0;
+			csiphy_dev->csiphy_state = CAM_CSIPHY_ACQUIRE;
+		}
+#endif
+
 		rc = cam_destroy_device_hdl(release.dev_handle);
 		if (rc < 0)
 			CAM_ERR(CAM_CSIPHY, "destroying the device hdl");
@@ -1236,6 +1265,16 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 			&ahb_vote, &axi_vote);
 		if (rc < 0) {
 			CAM_ERR(CAM_CSIPHY, "voting CPAS: %d", rc);
+#ifdef CONFIG_ONEPLUS_CAMERA
+			/*
+			 * A vote is still outstanding from a session that
+			 * did not release cleanly.  Drop it so the next
+			 * start finds the client idle; this one still
+			 * fails, since the PHY was not configured for it.
+			 */
+			if (rc == -EALREADY)
+				cam_cpas_stop(csiphy_dev->cpas_handle);
+#endif
 			goto release_mutex;
 		}
 
