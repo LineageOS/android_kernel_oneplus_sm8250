@@ -24,6 +24,216 @@
  * This function iterates through blocks stored in block->map, reads each
  * region and concatenate them into the pre-allocated block->mapdata
  */
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * OnePlus modules keep their calibration in the flash integrated into the
+ * LC898128 OIS actuator rather than in a discrete EEPROM.  That flash is
+ * not sequentially readable: it is driven through an indirect register
+ * window, one 32-bit word at a time, in bursts of a fixed length.
+ */
+/* 7-bit CCI slave address, as cci_client->sid holds it. */
+#define CAM_EEPROM_LC898128_SLAVE_ADDR	0x24
+
+#define LC898128_CMD_IO_ADR_ACCESS	0xC000
+#define LC898128_CMD_IO_DAT_ACCESS	0xD000
+
+#define LC898128_FLASH_RDATA		0xE07000
+#define LC898128_FLASH_ACSCNT		0xE07008
+#define LC898128_FLASH_ADDRESS		0xE0700C
+#define LC898128_FLASH_CMD		0xE07010
+#define LC898128_FLASH_CONTROL		0xE0701C
+
+#define LC898128_FLASH_CMD_READ		0x00000001
+#define LC898128_FLASH_CTRL_START	0x00000000
+#define LC898128_FLASH_CTRL_STOP	0x00000002
+
+#define LC898128_FLASH_USER_MAT		0
+#define LC898128_FLASH_MAX_ADDRESS	0x3FFF
+#define LC898128_FLASH_BURST_WORDS	32
+#define LC898128_FLASH_BURST_BYTES	(LC898128_FLASH_BURST_WORDS * 4)
+#define LC898128_IO_RETRIES		3
+
+static int cam_eeprom_lc898128_write(struct cam_eeprom_ctrl_t *e_ctrl,
+	uint32_t addr, uint32_t data)
+{
+	struct cam_sensor_i2c_reg_array reg = {
+		.reg_addr = addr,
+		.reg_data = data,
+	};
+	struct cam_sensor_i2c_reg_setting setting = {
+		.reg_setting = &reg,
+		.size = 1,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_DWORD,
+	};
+	int rc = -EINVAL;
+	int i;
+
+	for (i = 0; i < LC898128_IO_RETRIES; i++) {
+		rc = camera_io_dev_write(&e_ctrl->io_master_info, &setting,
+					 false);
+		if (!rc)
+			return 0;
+		CAM_WARN(CAM_EEPROM, "write of 0x%04x failed, retry %d",
+			 addr, i + 1);
+	}
+
+	return rc;
+}
+
+static int cam_eeprom_lc898128_read(struct cam_eeprom_ctrl_t *e_ctrl,
+	uint32_t addr, uint32_t *data)
+{
+	int rc = -EINVAL;
+	int i;
+
+	for (i = 0; i < LC898128_IO_RETRIES; i++) {
+		rc = camera_io_dev_read(&e_ctrl->io_master_info, addr, data,
+					CAMERA_SENSOR_I2C_TYPE_WORD,
+					CAMERA_SENSOR_I2C_TYPE_DWORD);
+		if (!rc)
+			return 0;
+		CAM_WARN(CAM_EEPROM, "read of 0x%04x failed, retry %d",
+			 addr, i + 1);
+	}
+
+	return rc;
+}
+
+/* Reach a controller register through the indirect address/data window. */
+static int cam_eeprom_lc898128_io_write(struct cam_eeprom_ctrl_t *e_ctrl,
+	uint32_t addr, uint32_t data)
+{
+	int rc;
+
+	rc = cam_eeprom_lc898128_write(e_ctrl, LC898128_CMD_IO_ADR_ACCESS,
+				       addr);
+	if (rc)
+		return rc;
+
+	return cam_eeprom_lc898128_write(e_ctrl, LC898128_CMD_IO_DAT_ACCESS,
+					 data);
+}
+
+static int cam_eeprom_lc898128_io_read(struct cam_eeprom_ctrl_t *e_ctrl,
+	uint32_t addr, uint32_t *data)
+{
+	int rc;
+
+	rc = cam_eeprom_lc898128_write(e_ctrl, LC898128_CMD_IO_ADR_ACCESS,
+				       addr);
+	if (rc)
+		return rc;
+
+	return cam_eeprom_lc898128_read(e_ctrl, LC898128_CMD_IO_DAT_ACCESS,
+					data);
+}
+
+/* Read @count words of the user matrix starting at flash word @addr. */
+static int cam_eeprom_lc898128_flash_read(struct cam_eeprom_ctrl_t *e_ctrl,
+	uint32_t addr, uint32_t *data, uint32_t count)
+{
+	uint32_t i;
+	int rc;
+
+	if (!count || count > LC898128_FLASH_BURST_WORDS ||
+		addr > LC898128_FLASH_MAX_ADDRESS)
+		return -EINVAL;
+
+	rc = cam_eeprom_lc898128_io_write(e_ctrl, LC898128_FLASH_ACSCNT,
+					  count - 1);
+	if (rc)
+		return rc;
+
+	rc = cam_eeprom_lc898128_io_write(e_ctrl, LC898128_FLASH_ADDRESS,
+		(LC898128_FLASH_USER_MAT << 16) |
+		(addr & LC898128_FLASH_MAX_ADDRESS));
+	if (rc)
+		return rc;
+
+	rc = cam_eeprom_lc898128_io_write(e_ctrl, LC898128_FLASH_CONTROL,
+					  LC898128_FLASH_CTRL_START);
+	if (rc)
+		return rc;
+
+	rc = cam_eeprom_lc898128_io_write(e_ctrl, LC898128_FLASH_CMD,
+					  LC898128_FLASH_CMD_READ);
+	if (rc)
+		return rc;
+
+	for (i = 0; i < count; i++) {
+		rc = cam_eeprom_lc898128_io_read(e_ctrl, LC898128_FLASH_RDATA,
+						 &data[i]);
+		if (rc)
+			break;
+	}
+
+	cam_eeprom_lc898128_io_write(e_ctrl, LC898128_FLASH_CONTROL,
+				     LC898128_FLASH_CTRL_STOP);
+
+	return rc;
+}
+
+/* Unpack one memory map block out of the actuator flash. */
+static int cam_eeprom_lc898128_read_block(struct cam_eeprom_ctrl_t *e_ctrl,
+	uint32_t addr, uint8_t *dest, uint32_t size)
+{
+	uint32_t data[LC898128_FLASH_BURST_WORDS];
+	uint32_t offset = 0;
+	int rc;
+
+	while (offset < size) {
+		uint32_t remain = size - offset;
+		uint32_t bytes = min_t(uint32_t, remain,
+				       LC898128_FLASH_BURST_BYTES);
+		uint32_t words = DIV_ROUND_UP(bytes, sizeof(*data));
+		uint32_t i;
+
+		rc = cam_eeprom_lc898128_flash_read(e_ctrl,
+			addr + offset / sizeof(*data), data, words);
+		if (rc) {
+			CAM_ERR(CAM_EEPROM, "flash read failed rc=%d", rc);
+			return rc;
+		}
+
+		/*
+		 * The flash only reads whole words, so a block whose size
+		 * is not a multiple of four ends in a partial one.
+		 */
+		for (i = 0; i < words; i++) {
+			__le32 word = cpu_to_le32(data[i]);
+			uint32_t len = min_t(uint32_t, sizeof(word),
+					     remain - i * sizeof(word));
+
+			memcpy(dest + offset + i * sizeof(word), &word, len);
+		}
+
+		offset += bytes;
+	}
+
+	return 0;
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
+/* Read one memory map block, from wherever this module stores it. */
+static int cam_eeprom_read_block(struct cam_eeprom_ctrl_t *e_ctrl,
+	struct cam_eeprom_memory_map_t *emap, uint8_t *dest)
+{
+#ifdef CONFIG_ONEPLUS_CAMERA
+	if (e_ctrl->io_master_info.master_type == CCI_MASTER &&
+		e_ctrl->io_master_info.cci_client &&
+		e_ctrl->io_master_info.cci_client->sid ==
+			CAM_EEPROM_LC898128_SLAVE_ADDR)
+		return cam_eeprom_lc898128_read_block(e_ctrl, emap->mem.addr,
+						      dest,
+						      emap->mem.valid_size);
+#endif
+	return camera_io_dev_read_seq(&e_ctrl->io_master_info, emap->mem.addr,
+				      dest, emap->mem.addr_type,
+				      emap->mem.data_type,
+				      emap->mem.valid_size);
+}
+
 static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 	struct cam_eeprom_memory_block_t *block)
 {
@@ -104,11 +314,7 @@ static int cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 		}
 
 		if (emap[j].mem.valid_size) {
-			rc = camera_io_dev_read_seq(&e_ctrl->io_master_info,
-				emap[j].mem.addr, memptr,
-				emap[j].mem.addr_type,
-				emap[j].mem.data_type,
-				emap[j].mem.valid_size);
+			rc = cam_eeprom_read_block(e_ctrl, &emap[j], memptr);
 			if (rc < 0) {
 				CAM_ERR(CAM_EEPROM, "read failed rc %d",
 					rc);
