@@ -226,6 +226,7 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 	struct cam_csiphy_info  *cam_cmd_csiphy_info = NULL;
 	size_t                  len;
 	size_t                  remain_len;
+	size_t                  info_size = sizeof(struct cam_csiphy_info);
 	int                     index;
 	uint32_t                lane_enable = 0;
 
@@ -292,8 +293,29 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 		return rc;
 	}
 
-	if ((len < sizeof(struct cam_csiphy_info)) ||
-		(cmd_desc->offset > (len - sizeof(struct cam_csiphy_info)))) {
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * The OnePlus camera HAL predates mipi_flags and sends the shorter
+	 * cam_csiphy_info that ended at data_rate.  Accept that layout and
+	 * treat the missing tail as zero rather than reading past the
+	 * descriptor userspace actually provided.
+	 */
+	if (cmd_desc->length < info_size) {
+		info_size = offsetof(struct cam_csiphy_info, mipi_flags);
+		if (cmd_desc->length < info_size) {
+			CAM_ERR(CAM_CSIPHY,
+				"csiphy info descriptor is %u bytes",
+				cmd_desc->length);
+			rc = -EINVAL;
+			cam_mem_put_cpu_buf(cmd_desc->mem_handle);
+			cam_mem_put_cpu_buf(cfg_dev->packet_handle);
+			return rc;
+		}
+	}
+#endif
+
+	if ((len < info_size) ||
+		(cmd_desc->offset > (len - info_size))) {
 		CAM_ERR(CAM_CSIPHY,
 			"Not enough buffer provided for cam_cisphy_info");
 		rc = -EINVAL;
@@ -325,7 +347,8 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 	csiphy_dev->csiphy_info[index].secure_mode =
 		cam_cmd_csiphy_info->secure_mode;
 	csiphy_dev->csiphy_info[index].mipi_flags =
-		cam_cmd_csiphy_info->mipi_flags;
+		(info_size == sizeof(struct cam_csiphy_info)) ?
+			cam_cmd_csiphy_info->mipi_flags : 0;
 	csiphy_dev->csiphy_info[index].csiphy_3phase =
 		cam_cmd_csiphy_info->csiphy_3phase;
 
