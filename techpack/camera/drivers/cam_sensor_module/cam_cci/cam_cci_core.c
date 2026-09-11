@@ -231,10 +231,12 @@ static void cam_cci_dump_registers(struct cci_device *cci_dev,
 	uint32_t read_val = 0;
 	uint32_t i = 0;
 	uint32_t reg_offset = 0;
+	uint32_t read_buf_level;
+	uint32_t read_data_reg_offset;
 	void __iomem *base = cci_dev->soc_info.reg_map[0].mem_base;
 
 	CAM_INFO(CAM_CCI, "**** CCI:%d register dump ****",
-		cci_dev->soc_info->index);
+		cci_dev->soc_info.index);
 
 	/* CCI Top Registers */
 	CAM_INFO(CAM_CCI, "****CCI TOP Registers ****");
@@ -248,11 +250,21 @@ static void cam_cci_dump_registers(struct cci_device *cci_dev,
 	/* CCI Master registers */
 	CAM_INFO(CAM_CCI, "****CCI MASTER %d Registers ****",
 		master);
+	read_buf_level = cam_io_r_mb(base +
+		CCI_I2C_M0_READ_BUF_LEVEL_ADDR + master * 0x100);
+	read_data_reg_offset = CCI_I2C_M0_READ_DATA_ADDR + master * 0x100;
 	for (i = 0; i < DEBUG_MASTER_REG_COUNT; i++) {
 		if ((i * 4) == 0x18)
 			continue;
 
 		reg_offset = DEBUG_MASTER_REG_START + master*0x100 + i * 4;
+		/*
+		 * Reading READ_DATA on an empty read FIFO latches a read
+		 * underflow status bit, so the dump would create the error
+		 * it is meant to describe.
+		 */
+		if (!read_buf_level && reg_offset == read_data_reg_offset)
+			continue;
 		read_val = cam_io_r_mb(base + reg_offset);
 		CAM_INFO(CAM_CCI, "offset = 0x%X value = 0x%X",
 			reg_offset, read_val);
