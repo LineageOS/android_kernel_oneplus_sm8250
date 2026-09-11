@@ -59,6 +59,22 @@ static long cam_cci_subdev_compat_ioctl(struct v4l2_subdev *sd,
 }
 #endif
 
+/*
+ * The OnePlus camera stack retries a failed sensor transfer rather than
+ * propagating the error, so the master has to come out of the reset that
+ * followed the error ready to accept the retry.  Waiters woken below
+ * therefore see a cleared status and the retry starts from a clean
+ * master, at the cost of the aborted transfer being reported as having
+ * succeeded.  Stock Qualcomm userspace expects the error instead.
+ */
+static inline void cam_cci_clear_master_status(
+	struct cam_cci_master_info *cci_master_info)
+{
+#ifdef CONFIG_ONEPLUS_CAMERA
+	cci_master_info->status = 0;
+#endif
+}
+
 irqreturn_t cam_cci_irq(int irq_num, void *data)
 {
 	uint32_t irq_status0, irq_status1, reg_bmsk;
@@ -83,6 +99,7 @@ irqreturn_t cam_cci_irq(int irq_num, void *data)
 				false;
 			if (!cci_master_info->status)
 				complete(&cci_master_info->reset_complete);
+			cam_cci_clear_master_status(cci_master_info);
 
 			complete_all(&cci_master_info->rd_done);
 			complete_all(&cci_master_info->th_complete);
@@ -93,6 +110,7 @@ irqreturn_t cam_cci_irq(int irq_num, void *data)
 				false;
 			if (!cci_master_info->status)
 				complete(&cci_master_info->reset_complete);
+			cam_cci_clear_master_status(cci_master_info);
 
 			complete_all(&cci_master_info->rd_done);
 			complete_all(&cci_master_info->th_complete);

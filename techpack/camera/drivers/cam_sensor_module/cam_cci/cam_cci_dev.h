@@ -38,7 +38,28 @@
 #define CYCLES_PER_MICRO_SEC_DEFAULT 4915
 #define CCI_MAX_DELAY 1000000
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * OnePlus sensor bring-up programs long register arrays over CCI and the
+ * OnSemi OIS firmware download holds a master for far longer than a
+ * single register transfer takes.  100 ms aborts those mid-flight and
+ * forces a master reset, which the sensor then has to recover from.
+ */
+#define CCI_TIMEOUT msecs_to_jiffies(1800)
+
+/* Dump the CCI block when a transfer fails. */
+#define DUMP_CCI_REGISTERS
+#else
 #define CCI_TIMEOUT msecs_to_jiffies(100)
+#endif
+
+/*
+ * A master reset is a hardware operation of fixed cost, so it keeps the
+ * stock timeout however long the transfers themselves are allowed to be:
+ * a failing transfer must not hold the master for the transfer timeout
+ * and then again for the reset that follows it.
+ */
+#define CCI_RESET_TIMEOUT msecs_to_jiffies(100)
 
 #define NUM_QUEUES 2
 

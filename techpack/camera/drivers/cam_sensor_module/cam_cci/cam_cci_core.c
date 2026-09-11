@@ -53,7 +53,8 @@ static void cam_cci_flush_queue(struct cci_device *cci_dev,
 		reinit_completion(&cci_dev->cci_master_info[master]
 			.reset_complete);
 	rc = wait_for_completion_timeout(
-		&cci_dev->cci_master_info[master].reset_complete, CCI_TIMEOUT);
+		&cci_dev->cci_master_info[master].reset_complete,
+		CCI_RESET_TIMEOUT);
 	if (rc < 0) {
 		CAM_ERR(CAM_CCI, "wait failed");
 	} else if (rc == 0) {
@@ -74,7 +75,7 @@ static void cam_cci_flush_queue(struct cci_device *cci_dev,
 		/* wait for reset done irq */
 		rc = wait_for_completion_timeout(
 			&cci_dev->cci_master_info[master].reset_complete,
-			CCI_TIMEOUT);
+			CCI_RESET_TIMEOUT);
 		if (rc <= 0)
 			CAM_ERR(CAM_CCI, "wait failed %d", rc);
 		cci_dev->cci_master_info[master].status = 0;

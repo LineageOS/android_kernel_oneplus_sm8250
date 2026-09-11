@@ -46,7 +46,7 @@ static int cam_cci_init_master(struct cci_device *cci_dev,
 		}
 		if (!wait_for_completion_timeout(
 			&cci_dev->cci_master_info[master].reset_complete,
-			CCI_TIMEOUT)) {
+			CCI_RESET_TIMEOUT)) {
 			CAM_ERR(CAM_CCI,
 				"Failed: reset complete timeout for master: %d",
 				master);
