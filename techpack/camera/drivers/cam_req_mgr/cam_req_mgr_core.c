@@ -2396,25 +2396,24 @@ end:
  *
  * @return: 0 on success.
  */
-int cam_req_mgr_process_add_req(void *priv, void *data)
+/*
+ * __cam_req_mgr_mark_req_ready()
+ *
+ * @brief  : Record that @add_req's device has its part of the request
+ *           ready, and mark the request ready once every device on the
+ *           link has done so.
+ * @link   : link the device belongs to
+ * @add_req: request the device reported
+ *
+ * Called with link->req.lock held.
+ */
+static int __cam_req_mgr_mark_req_ready(struct cam_req_mgr_core_link *link,
+	struct cam_req_mgr_add_request *add_req)
 {
-	int                                  rc = 0, i = 0, idx;
-	struct cam_req_mgr_add_request      *add_req = NULL;
-	struct cam_req_mgr_core_link        *link = NULL;
 	struct cam_req_mgr_connected_device *device = NULL;
 	struct cam_req_mgr_req_tbl          *tbl = NULL;
-	struct cam_req_mgr_tbl_slot         *slot = NULL;
-	struct crm_task_payload             *task_data = NULL;
-
-	if (!data || !priv) {
-		CAM_ERR(CAM_CRM, "input args NULL %pK %pK", data, priv);
-		rc = -EINVAL;
-		goto end;
-	}
-
-	link = (struct cam_req_mgr_core_link *)priv;
-	task_data = (struct crm_task_payload *)data;
-	add_req = (struct cam_req_mgr_add_request *)&task_data->u;
+	struct cam_req_mgr_tbl_slot         *slot;
+	int                                  i, idx;
 
 	for (i = 0; i < link->num_devs; i++) {
 		device = &link->l_dev[i];
@@ -2423,14 +2422,13 @@ int cam_req_mgr_process_add_req(void *priv, void *data)
 			break;
 		}
 	}
+
 	if (!tbl) {
-		CAM_ERR_RATE_LIMIT(CAM_CRM, "dev_hdl not found %x, %x %x",
-			add_req->dev_hdl,
-			link->l_dev[0].dev_hdl,
-			link->l_dev[1].dev_hdl);
-		rc = -EINVAL;
-		goto end;
+		CAM_ERR_RATE_LIMIT(CAM_CRM, "dev_hdl not found %x",
+			add_req->dev_hdl);
+		return -EINVAL;
 	}
+
 	/*
 	 * Go through request table and add
 	 * request id to proper table
@@ -2438,16 +2436,12 @@ int cam_req_mgr_process_add_req(void *priv, void *data)
 	 * 2. goto table of this device based on p_delay
 	 * 3. mark req_ready_map with this dev_bit.
 	 */
-
-	mutex_lock(&link->req.lock);
 	idx = __cam_req_mgr_find_slot_for_req(link->req.in_q, add_req->req_id);
 	if (idx < 0) {
 		CAM_ERR(CAM_CRM,
 			"req %lld not found in in_q for dev %s on link 0x%x",
 			add_req->req_id, device->dev_info.name, link->link_hdl);
-		rc = -EBADSLT;
-		mutex_unlock(&link->req.lock);
-		goto end;
+		return -EBADSLT;
 	}
 
 	slot = &tbl->slot[idx];
@@ -2488,9 +2482,30 @@ int cam_req_mgr_process_add_req(void *priv, void *data)
 			link->link_hdl, idx, add_req->req_id, tbl->pd);
 		slot->state = CRM_REQ_STATE_READY;
 	}
+
+	return 0;
+}
+
+int cam_req_mgr_process_add_req(void *priv, void *data)
+{
+	int                                  rc = 0;
+	struct cam_req_mgr_add_request      *add_req = NULL;
+	struct cam_req_mgr_core_link        *link = NULL;
+	struct crm_task_payload             *task_data = NULL;
+
+	if (!data || !priv) {
+		CAM_ERR(CAM_CRM, "input args NULL %pK %pK", data, priv);
+		return -EINVAL;
+	}
+
+	link = (struct cam_req_mgr_core_link *)priv;
+	task_data = (struct crm_task_payload *)data;
+	add_req = (struct cam_req_mgr_add_request *)&task_data->u;
+
+	mutex_lock(&link->req.lock);
+	rc = __cam_req_mgr_mark_req_ready(link, add_req);
 	mutex_unlock(&link->req.lock);
 
-end:
 	return rc;
 }
 
