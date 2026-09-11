@@ -14,6 +14,230 @@
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * GC5035 modules store a defect-pixel correction table and a set of chip
+ * revision register overrides in OTP.  The sensor does not apply either
+ * on its own: the driver has to read them out once at probe, while the
+ * OTP read window is open, and replay them after every initial
+ * configuration.  Without this the module streams with uncorrected
+ * defective pixels.
+ */
+#define GC5035_OTP_READ_INIT		0
+#define GC5035_OTP_DPC_PAGE		1
+#define GC5035_OTP_READ_CLOSE		2
+#define GC5035_OTP_DPC_UPDATE_1		3
+#define GC5035_OTP_DPC_UPDATE_2		4
+#define GC5035_OTP_CHIPV_PAGE_8		5
+#define GC5035_OTP_CHIPV_PAGE_9		6
+
+#define GC5035_OTP_DPC_INFO_ADDR	0xcd
+#define GC5035_OTP_DPC_INFO_COUNT	3
+#define GC5035_OTP_DPC_FLAG_VALID	1
+
+#define GC5035_OTP_CHIPV_PAGE8_ADDR	0xd0
+#define GC5035_OTP_CHIPV_PAGE8_COUNT	0x10
+#define GC5035_OTP_CHIPV_PAGE9_ADDR	0xc0
+#define GC5035_OTP_CHIPV_PAGE9_COUNT	0x0a
+#define GC5035_OTP_CHIPV_COUNT		(GC5035_OTP_CHIPV_PAGE8_COUNT + \
+					 GC5035_OTP_CHIPV_PAGE9_COUNT)
+
+/* Five override slots, each describing two page/address/value triples. */
+#define GC5035_CHIPV_SLOTS		5
+#define GC5035_CHIPV_SLOT_SIZE		5
+#define GC5035_CHIPV_PAGE_REG		0xfe
+
+#define GC5035_DPC_TOTAL_HI_ADDR	0x01
+#define GC5035_DPC_TOTAL_LO_ADDR	0x02
+
+struct cam_sensor_dpc_reg_setting_array {
+	struct cam_sensor_i2c_reg_array reg_setting[25];
+	unsigned short size;
+	enum camera_sensor_i2c_type addr_type;
+	enum camera_sensor_i2c_type data_type;
+	unsigned short delay;
+};
+
+static const struct cam_sensor_dpc_reg_setting_array gc5035_otp_setting[7] = {
+#include "CAM_GC5035_SPC_SENSOR_SETTINGS.h"
+};
+
+/* Read once at probe, replayed on every initial configuration. */
+static uint32_t gc5035_dpc_total;
+static bool gc5035_dpc_valid;
+static uint32_t gc5035_chipv[GC5035_OTP_CHIPV_COUNT];
+
+static int gc5035_apply_otp_setting(struct cam_sensor_ctrl_t *s_ctrl,
+	unsigned int index)
+{
+	const struct cam_sensor_dpc_reg_setting_array *entry =
+		&gc5035_otp_setting[index];
+	struct cam_sensor_i2c_reg_setting setting = {
+		.reg_setting = (struct cam_sensor_i2c_reg_array *)
+			entry->reg_setting,
+		.size = entry->size,
+		.addr_type = entry->addr_type,
+		.data_type = entry->data_type,
+		.delay = entry->delay,
+	};
+	int rc;
+
+	rc = camera_io_dev_write(&s_ctrl->io_master_info, &setting, false);
+	if (rc < 0)
+		CAM_ERR(CAM_SENSOR, "GC5035 OTP setting %u failed: %d",
+			index, rc);
+
+	return rc;
+}
+
+static int gc5035_read_otp_block(struct cam_sensor_ctrl_t *s_ctrl,
+	unsigned int page, uint32_t addr, uint32_t *out, unsigned int count)
+{
+	unsigned int i;
+	int rc;
+
+	rc = gc5035_apply_otp_setting(s_ctrl, page);
+	if (rc < 0)
+		return rc;
+
+	for (i = 0; i < count; i++) {
+		rc = camera_io_dev_read(&s_ctrl->io_master_info, addr + i,
+					&out[i], CAMERA_SENSOR_I2C_TYPE_BYTE,
+					CAMERA_SENSOR_I2C_TYPE_BYTE);
+		if (rc < 0) {
+			CAM_ERR(CAM_SENSOR,
+				"GC5035 OTP read of 0x%x failed: %d",
+				addr + i, rc);
+			return rc;
+		}
+	}
+
+	return gc5035_apply_otp_setting(s_ctrl, GC5035_OTP_READ_CLOSE);
+}
+
+/* Read the defect table size and the chip revision overrides out of OTP. */
+static int cam_sensor_gc5035_read_otp(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	uint32_t dpc_info[GC5035_OTP_DPC_INFO_COUNT] = {0};
+	int rc;
+
+	gc5035_dpc_valid = false;
+	gc5035_dpc_total = 0;
+	memset(gc5035_chipv, 0, sizeof(gc5035_chipv));
+
+	rc = gc5035_apply_otp_setting(s_ctrl, GC5035_OTP_READ_INIT);
+	if (rc < 0)
+		return rc;
+
+	rc = gc5035_read_otp_block(s_ctrl, GC5035_OTP_DPC_PAGE,
+				   GC5035_OTP_DPC_INFO_ADDR, dpc_info,
+				   ARRAY_SIZE(dpc_info));
+	if (rc < 0)
+		return rc;
+
+	if (dpc_info[0] == GC5035_OTP_DPC_FLAG_VALID) {
+		gc5035_dpc_valid = true;
+		gc5035_dpc_total = dpc_info[1] + dpc_info[2];
+		CAM_INFO(CAM_SENSOR, "GC5035 defect table holds %u entries",
+			 gc5035_dpc_total);
+	}
+
+	rc = gc5035_read_otp_block(s_ctrl, GC5035_OTP_CHIPV_PAGE_8,
+				   GC5035_OTP_CHIPV_PAGE8_ADDR, gc5035_chipv,
+				   GC5035_OTP_CHIPV_PAGE8_COUNT);
+	if (rc < 0)
+		return rc;
+
+	return gc5035_read_otp_block(s_ctrl, GC5035_OTP_CHIPV_PAGE_9,
+				     GC5035_OTP_CHIPV_PAGE9_ADDR,
+				     &gc5035_chipv[GC5035_OTP_CHIPV_PAGE8_COUNT],
+				     GC5035_OTP_CHIPV_PAGE9_COUNT);
+}
+
+/* Program the defect table size the module reported at probe. */
+static int cam_sensor_gc5035_write_dpc(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	struct cam_sensor_i2c_reg_array total[2] = {
+		{
+			.reg_addr = GC5035_DPC_TOTAL_HI_ADDR,
+			.reg_data = (gc5035_dpc_total >> 8) & 0x07,
+		},
+		{
+			.reg_addr = GC5035_DPC_TOTAL_LO_ADDR,
+			.reg_data = gc5035_dpc_total & 0xff,
+		},
+	};
+	struct cam_sensor_i2c_reg_setting setting = {
+		.reg_setting = total,
+		.size = ARRAY_SIZE(total),
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+	};
+	int rc;
+
+	if (!gc5035_dpc_valid)
+		return 0;
+
+	rc = gc5035_apply_otp_setting(s_ctrl, GC5035_OTP_DPC_UPDATE_1);
+	if (rc < 0)
+		return rc;
+
+	rc = camera_io_dev_write(&s_ctrl->io_master_info, &setting, false);
+	if (rc < 0) {
+		CAM_ERR(CAM_SENSOR, "GC5035 defect count write failed: %d", rc);
+		return rc;
+	}
+
+	return gc5035_apply_otp_setting(s_ctrl, GC5035_OTP_DPC_UPDATE_2);
+}
+
+/*
+ * Replay the chip revision overrides.  Each of the five slots carries two
+ * page/address/value triples, either of which may be marked absent.
+ */
+static int cam_sensor_gc5035_update_regs(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	struct cam_sensor_i2c_reg_array regs[GC5035_CHIPV_SLOTS * 4] = {};
+	struct cam_sensor_i2c_reg_setting setting = {
+		.reg_setting = regs,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+	};
+	unsigned int count = 0;
+	unsigned int i;
+
+	if ((gc5035_chipv[0] & 0x03) != GC5035_OTP_DPC_FLAG_VALID) {
+		CAM_DBG(CAM_SENSOR, "GC5035 has no chip revision overrides");
+		return 0;
+	}
+
+	for (i = 0; i < GC5035_CHIPV_SLOTS; i++) {
+		const uint32_t *slot = &gc5035_chipv[1 + i *
+						     GC5035_CHIPV_SLOT_SIZE];
+
+		if ((slot[0] >> 3) & 0x01) {
+			regs[count].reg_addr = GC5035_CHIPV_PAGE_REG;
+			regs[count++].reg_data = slot[0] & 0x07;
+			regs[count].reg_addr = slot[1];
+			regs[count++].reg_data = slot[2];
+		}
+		if ((slot[0] >> 7) & 0x01) {
+			regs[count].reg_addr = GC5035_CHIPV_PAGE_REG;
+			regs[count++].reg_data = (slot[0] & 0x70) >> 4;
+			regs[count].reg_addr = slot[3];
+			regs[count++].reg_data = slot[4];
+		}
+	}
+
+	if (!count)
+		return 0;
+
+	setting.size = count;
+
+	return camera_io_dev_write(&s_ctrl->io_master_info, &setting, false);
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 static void cam_sensor_update_req_mgr(
 	struct cam_sensor_ctrl_t *s_ctrl,
 	struct cam_packet *csl_packet)
@@ -799,6 +1023,10 @@ void cam_sensor_shutdown(struct cam_sensor_ctrl_t *s_ctrl)
 #define CAM_SENSOR_ID_IMX586		0x586
 #define CAM_SENSOR_ID_IMX481		0x481
 #define CAM_SENSOR_ID_IMX689		0x689
+#define CAM_SENSOR_ID_GC5035		0x5035
+
+/* Only the module variant reporting this identifier carries the OTP. */
+#define CAM_SENSOR_GC5035_OTP_MODULE	1
 
 /* IMX481 publishes its module identifier from OTP page 0x1b. */
 #define CAM_IMX481_OTP_PAGE_ADDR	0x0A02
@@ -964,6 +1192,20 @@ int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
 	rc = cam_sensor_match_module_vendor(s_ctrl, chipid);
 	if (rc < 0)
 		return rc;
+
+	if (chipid == CAM_SENSOR_ID_GC5035 &&
+		s_ctrl->sensordata->id_info.sensor_id ==
+			CAM_SENSOR_GC5035_OTP_MODULE) {
+		/*
+		 * The OTP read sequence is only valid at the slower bus
+		 * rate the module is probed at.
+		 */
+		s_ctrl->io_master_info.cci_client->i2c_freq_mode =
+			I2C_FAST_MODE;
+		cam_sensor_gc5035_read_otp(s_ctrl);
+		s_ctrl->io_master_info.cci_client->i2c_freq_mode =
+			I2C_FAST_PLUS_MODE;
+	}
 #endif
 
 	return rc;
@@ -1612,6 +1854,17 @@ int cam_sensor_apply_settings(struct cam_sensor_ctrl_t *s_ctrl,
 				}
 			}
 			CAM_TRACE_END();
+#ifdef CONFIG_ONEPLUS_CAMERA
+			if (s_ctrl->sensordata->slave_info.sensor_id ==
+				CAM_SENSOR_ID_GC5035 &&
+				s_ctrl->sensordata->id_info.sensor_id ==
+					CAM_SENSOR_GC5035_OTP_MODULE &&
+				opcode ==
+				CAM_SENSOR_PACKET_OPCODE_SENSOR_INITIAL_CONFIG) {
+				cam_sensor_gc5035_write_dpc(s_ctrl);
+				cam_sensor_gc5035_update_regs(s_ctrl);
+			}
+#endif
 		}
 	} else {
 		offset = req_id % MAX_PER_FRAME_ARRAY;
