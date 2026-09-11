@@ -6,6 +6,7 @@
 
 #include "cam_sensor_io.h"
 #include "cam_sensor_i2c.h"
+#include "cam_trace_marker.h"
 
 int32_t camera_io_dev_poll(struct camera_io_master *io_master_info,
 	uint32_t addr, uint16_t data, uint32_t data_mask,
@@ -133,6 +134,10 @@ int32_t camera_io_dev_write(struct camera_io_master *io_master_info,
 	}
 
 	if (io_master_info->master_type == CCI_MASTER) {
+		CAM_TRACE_PULSE(write_setting->size, "KMD %d_%d_0x%x Write",
+				io_master_info->cci_client->cci_device,
+				io_master_info->cci_client->cci_i2c_master,
+				io_master_info->cci_client->sid * 2);
 		return cam_cci_i2c_write_table(io_master_info,
 			write_setting, force_low_priority);
 	} else if (io_master_info->master_type == I2C_MASTER) {
@@ -166,6 +171,11 @@ int32_t camera_io_dev_write_continuous(struct camera_io_master *io_master_info,
 	}
 
 	if (io_master_info->master_type == CCI_MASTER) {
+		CAM_TRACE_PULSE(write_setting->size,
+				"KMD %d_%d_0x%x Continuous Write",
+				io_master_info->cci_client->cci_device,
+				io_master_info->cci_client->cci_i2c_master,
+				io_master_info->cci_client->sid * 2);
 		return cam_cci_i2c_write_continuous_table(io_master_info,
 			write_setting, cam_sensor_i2c_write_flag,
 			force_low_priority);

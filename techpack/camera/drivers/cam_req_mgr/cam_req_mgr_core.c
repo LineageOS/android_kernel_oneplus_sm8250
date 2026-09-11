@@ -14,6 +14,7 @@
 #include "cam_req_mgr_workq.h"
 #include "cam_req_mgr_debug.h"
 #include "cam_trace.h"
+#include "cam_trace_marker.h"
 #include "cam_debug_util.h"
 #include "cam_req_mgr_dev.h"
 
@@ -207,6 +208,13 @@ static void __cam_req_mgr_find_dev_name(
 				"Skip Frame: req: %lld not ready on link: 0x%x for pd: %d dev: %s open_req count: %d",
 				req_id, link->link_hdl, pd, dev->dev_info.name,
 				link->open_req_cnt);
+			CAM_TRACE_PULSE(req_id, "KMD %d_4 Skip Frame",
+					link->link_hdl);
+			CAM_TRACE_EVENT(
+				"Skip Frame: req: %lld not ready on link: 0x%x for pd: %d dev: %d_%d_%s open_req count: %d",
+				req_id, link->link_hdl, pd,
+				dev->dev_info.dev_id, dev->dev_info.dev_hdl,
+				dev->dev_info.name, link->open_req_cnt);
 		}
 	}
 }
@@ -774,6 +782,11 @@ static int __cam_req_mgr_send_req(struct cam_req_mgr_core_link *link,
 				}
 			}
 			trace_cam_req_mgr_apply_request(link, &apply_req, dev);
+			CAM_TRACE_PULSE(apply_req.request_id,
+					"KMD %d_5 ApplyRequest %d_%s",
+					apply_req.link_hdl,
+					dev->dev_info.dev_id,
+					dev->dev_info.name);
 		}
 	}
 	if (rc < 0) {
@@ -1401,6 +1414,9 @@ static int __cam_req_mgr_process_req(struct cam_req_mgr_core_link *link,
 		in_q->slot[in_q->rd_idx].req_id, in_q->rd_idx,
 		in_q->slot[in_q->rd_idx].status, link->link_hdl,
 		in_q->slot[in_q->rd_idx].additional_timeout);
+
+	CAM_TRACE_PULSE(in_q->slot[in_q->rd_idx].req_id,
+			"KMD %d_3 Process Request %d", link->link_hdl, trigger);
 
 	slot = &in_q->slot[in_q->rd_idx];
 	if (slot->status == CRM_SLOT_STATUS_NO_REQ) {
@@ -2406,6 +2422,9 @@ int cam_req_mgr_process_add_req(void *priv, void *data)
 		slot->req_ready_map);
 
 	trace_cam_req_mgr_add_req(link, idx, add_req, tbl, device);
+	CAM_TRACE_PULSE(add_req->req_id, "KMD %d_2 AddRequest %d_%s",
+			add_req->link_hdl, device->dev_info.dev_id,
+			device->dev_info.name);
 
 	if (slot->req_ready_map == tbl->dev_mask) {
 		CAM_DBG(CAM_REQ,
@@ -2732,6 +2751,11 @@ static int cam_req_mgr_cb_add_req(struct cam_req_mgr_add_request *add_req)
 	CAM_DBG(CAM_REQ, "dev name %s dev_hdl %d dev req %lld",
 		__cam_req_mgr_dev_handle_to_name(add_req->dev_hdl, link),
 		add_req->dev_hdl, add_req->req_id);
+	CAM_TRACE_EVENT(
+		"ReqMgr AddRequest dev name %s dev_hdl %d dev req %lld, skip_before_applying %d link_state %d",
+		__cam_req_mgr_dev_handle_to_name(add_req->dev_hdl, link),
+		add_req->dev_hdl, add_req->req_id,
+		add_req->skip_before_applying, link->state);
 
 	mutex_lock(&link->lock);
 
@@ -3775,6 +3799,8 @@ int cam_req_mgr_schedule_request(
 
 	CAM_DBG(CAM_REQ, "Open req %lld on link 0x%x with sync_mode %d",
 		sched_req->req_id, sched_req->link_hdl, sched_req->sync_mode);
+	CAM_TRACE_PULSE(sched_req->req_id, "KMD %d_1 OpenRequest",
+			sched_req->link_hdl);
 end:
 	mutex_unlock(&g_crm_core_dev->crm_lock);
 	return rc;

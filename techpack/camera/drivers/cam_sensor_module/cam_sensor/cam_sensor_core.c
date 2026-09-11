@@ -10,6 +10,7 @@
 #include "cam_sensor_util.h"
 #include "cam_soc_util.h"
 #include "cam_trace.h"
+#include "cam_trace_marker.h"
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
 
@@ -1298,13 +1299,21 @@ int cam_sensor_power_up(struct cam_sensor_ctrl_t *s_ctrl)
 		}
 	}
 
+	CAM_TRACE_BEGIN("%d_%d_0x%x Power Up", s_ctrl->cci_num,
+			s_ctrl->cci_i2c_master,
+			s_ctrl->sensordata->slave_info.sensor_id);
 	rc = cam_sensor_core_power_up(power_info, soc_info);
+	CAM_TRACE_END();
 	if (rc < 0) {
 		CAM_ERR(CAM_SENSOR, "power up the core is failed:%d", rc);
 		return rc;
 	}
 
+	CAM_TRACE_BEGIN("%d_%d_0x%x Init", s_ctrl->cci_num,
+			s_ctrl->cci_i2c_master,
+			s_ctrl->sensordata->slave_info.sensor_id);
 	rc = camera_io_init(&(s_ctrl->io_master_info));
+	CAM_TRACE_END();
 	if (rc < 0)
 		CAM_ERR(CAM_SENSOR, "cci_init failed: rc: %d", rc);
 
@@ -1397,6 +1406,11 @@ int cam_sensor_apply_settings(struct cam_sensor_ctrl_t *s_ctrl,
 			return 0;
 		}
 		if (i2c_set->is_settings_valid == 1) {
+			CAM_TRACE_BEGIN("%d_%d_0x%x Apply Setting %d",
+					s_ctrl->cci_num,
+					s_ctrl->cci_i2c_master,
+					s_ctrl->sensordata->slave_info.sensor_id,
+					opcode);
 			list_for_each_entry(i2c_list,
 				&(i2c_set->list_head), list) {
 				rc = cam_sensor_i2c_modes_util(s_ctrl,
@@ -1405,9 +1419,11 @@ int cam_sensor_apply_settings(struct cam_sensor_ctrl_t *s_ctrl,
 					CAM_ERR(CAM_SENSOR,
 						"Failed to apply settings: %d",
 						rc);
+					CAM_TRACE_END();
 					goto EXIT_RESTORE;
 				}
 			}
+			CAM_TRACE_END();
 		}
 	} else {
 		offset = req_id % MAX_PER_FRAME_ARRAY;

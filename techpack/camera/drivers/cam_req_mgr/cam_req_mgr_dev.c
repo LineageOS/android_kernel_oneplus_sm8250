@@ -27,6 +27,7 @@
 #include "cam_mem_mgr.h"
 #include "cam_debug_util.h"
 #include "cam_common_util.h"
+#include "cam_trace_marker.h"
 
 #define CAM_REQ_MGR_EVENT_MAX 100
 
@@ -331,12 +332,14 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		}
 
 		rc = cam_req_mgr_create_session(&ses_info);
-		if (!rc)
+		if (!rc) {
+			cam_trace_set_provider(task_tgid_nr(current));
 			if (copy_to_user(
 				u64_to_user_ptr(k_ioctl->handle),
 				&ses_info,
 				sizeof(struct cam_req_mgr_session_info)))
 				rc = -EFAULT;
+		}
 		}
 		break;
 
@@ -353,6 +356,8 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		}
 
 		rc = cam_req_mgr_destroy_session(&ses_info, false);
+		if (!rc)
+			cam_trace_set_provider(0);
 		}
 		break;
 

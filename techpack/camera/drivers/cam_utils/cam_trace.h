@@ -318,6 +318,23 @@ TRACE_EVENT(cam_cdm_cb,
 	)
 );
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+TRACE_EVENT(cam_tracing_mark_write,
+	TP_PROTO(const char *marker),
+	TP_ARGS(marker),
+	TP_STRUCT__entry(
+		__string(marker, marker)
+	),
+	TP_fast_assign(
+		__assign_str(marker, marker);
+	),
+	TP_printk(
+		"%s",
+		__get_str(marker)
+	)
+);
+#endif
+
 #endif /* _CAM_TRACE_H */
 
 /* This part must be outside protection */
