@@ -31,6 +31,22 @@
 
 #define CAM_REQ_MGR_EVENT_MAX 100
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * Link control gained init_timeout[] after the camera ABI the OnePlus
+ * HAL was built against was released.  Its requests are one array
+ * shorter, so the exact size check below rejects every one of them and
+ * no link is ever activated.
+ */
+struct cam_req_mgr_link_control_legacy {
+	int32_t ops;
+	int32_t session_hdl;
+	int32_t num_links;
+	int32_t reserved;
+	int32_t link_hdls[MAX_LINKS_PER_SESSION];
+};
+#endif
+
 static struct cam_req_mgr_device g_dev;
 struct kmem_cache *g_cam_req_mgr_timer_cachep;
 
@@ -551,6 +567,31 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		break;
 	case CAM_REQ_MGR_LINK_CONTROL: {
 		struct cam_req_mgr_link_control cmd;
+#ifdef CONFIG_ONEPLUS_CAMERA
+		struct cam_req_mgr_link_control_legacy legacy;
+
+		if (k_ioctl->size == sizeof(legacy)) {
+			if (copy_from_user(&legacy,
+				u64_to_user_ptr(k_ioctl->handle),
+				sizeof(legacy))) {
+				rc = -EFAULT;
+				break;
+			}
+
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.ops = legacy.ops;
+			cmd.session_hdl = legacy.session_hdl;
+			cmd.num_links = legacy.num_links;
+			cmd.reserved = legacy.reserved;
+			memcpy(cmd.link_hdls, legacy.link_hdls,
+			       sizeof(cmd.link_hdls));
+
+			rc = cam_req_mgr_link_control(&cmd);
+			if (rc)
+				rc = -EINVAL;
+			break;
+		}
+#endif
 
 		if (k_ioctl->size != sizeof(cmd))
 			return -EINVAL;
