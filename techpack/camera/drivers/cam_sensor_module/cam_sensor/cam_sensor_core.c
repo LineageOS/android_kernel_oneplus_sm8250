@@ -1335,6 +1335,11 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 		struct cam_sensor_acquire_dev sensor_acq_dev;
 		struct cam_create_dev_hdl bridge_params;
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+		/* A normal session shuts the sensor down again on close. */
+		s_ctrl->in_factory_test = false;
+#endif
+
 		if ((s_ctrl->is_probe_succeed == 0) ||
 			(s_ctrl->sensor_state != CAM_SENSOR_INIT)) {
 			CAM_WARN(CAM_SENSOR,

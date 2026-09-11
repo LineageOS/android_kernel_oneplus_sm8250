@@ -115,6 +115,9 @@ struct cam_sensor_ctrl_t {
 	uint16_t pipeline_delay;
 	int32_t open_cnt;
 	bool force_low_priority_for_init_setting;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	bool in_factory_test;
+#endif
 };
 
 #endif /* _CAM_SENSOR_DEV_H_ */

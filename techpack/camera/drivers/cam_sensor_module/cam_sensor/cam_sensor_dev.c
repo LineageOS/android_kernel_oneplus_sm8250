@@ -8,6 +8,192 @@
 #include "cam_sensor_soc.h"
 #include "cam_sensor_core.h"
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * Factory test brings a sensor up outside a camera session: userspace
+ * powers the sensor on, the driver programs a fixed streaming
+ * configuration for it, and the test rig checks that the module produces
+ * an image.  The register sequences are per sensor and are not part of
+ * any packet userspace sends, so they are carried here.
+ */
+struct cam_sensor_i2c_reg_setting_array {
+	struct cam_sensor_i2c_reg_array reg_setting[1024];
+	unsigned short size;
+	enum camera_sensor_i2c_type addr_type;
+	enum camera_sensor_i2c_type data_type;
+	unsigned short delay;
+};
+
+struct cam_sensor_settings {
+	struct cam_sensor_i2c_reg_setting_array imx586_setting0;
+	struct cam_sensor_i2c_reg_setting_array imx586_setting1;
+	struct cam_sensor_i2c_reg_setting_array streamoff;
+	struct cam_sensor_i2c_reg_setting_array s5k3m5_setting;
+	struct cam_sensor_i2c_reg_setting_array imx471_setting;
+	struct cam_sensor_i2c_reg_setting_array imx481_setting;
+	struct cam_sensor_i2c_reg_setting_array gc5035_setting;
+	struct cam_sensor_i2c_reg_setting_array imx689_setting;
+	struct cam_sensor_i2c_reg_setting_array gc2375_setting;
+	struct cam_sensor_i2c_reg_setting_array hi846_setting;
+	struct cam_sensor_i2c_reg_setting_array imx616_setting;
+	struct cam_sensor_i2c_reg_setting_array gc8054_setting;
+	struct cam_sensor_i2c_reg_setting_array ov02b10_setting;
+	struct cam_sensor_i2c_reg_setting_array ov8856_setting;
+	struct cam_sensor_i2c_reg_setting_array gc02m1b_setting;
+};
+
+static const struct cam_sensor_settings sensor_settings = {
+#include "CAM_SENSOR_SETTINGS.h"
+};
+
+/**
+ * struct cam_sensor_ftm_mode - factory-test configuration of one sensor
+ *
+ * @sensor_id : sensor identifier reported at probe
+ * @first     : register sequence to program
+ * @second    : continuation of @first, for sensors whose sequence does
+ *              not fit one array
+ * @addr_type : register address width of both sequences
+ * @data_type : register data width of both sequences
+ */
+struct cam_sensor_ftm_mode {
+	uint16_t sensor_id;
+	const struct cam_sensor_i2c_reg_setting_array *first;
+	const struct cam_sensor_i2c_reg_setting_array *second;
+	enum camera_sensor_i2c_type addr_type;
+	enum camera_sensor_i2c_type data_type;
+};
+
+#define CAM_SENSOR_FTM_MODE(_id, _first, _addr, _data) {		\
+	.sensor_id = (_id),						\
+	.first = &sensor_settings._first,				\
+	.addr_type = CAMERA_SENSOR_I2C_TYPE_##_addr,			\
+	.data_type = CAMERA_SENSOR_I2C_TYPE_##_data,			\
+}
+
+static const struct cam_sensor_ftm_mode cam_sensor_ftm_modes[] = {
+	{
+		.sensor_id = 0x586,
+		.first = &sensor_settings.imx586_setting0,
+		.second = &sensor_settings.imx586_setting1,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+	},
+	CAM_SENSOR_FTM_MODE(0x30d5, s5k3m5_setting,  WORD, WORD),
+	CAM_SENSOR_FTM_MODE(0x471,  imx471_setting,  WORD, BYTE),
+	CAM_SENSOR_FTM_MODE(0x481,  imx481_setting,  WORD, BYTE),
+	CAM_SENSOR_FTM_MODE(0x5035, gc5035_setting,  BYTE, BYTE),
+	CAM_SENSOR_FTM_MODE(0x689,  imx689_setting,  WORD, BYTE),
+	CAM_SENSOR_FTM_MODE(0x2375, gc2375_setting,  BYTE, BYTE),
+	CAM_SENSOR_FTM_MODE(0x4608, hi846_setting,   WORD, WORD),
+	CAM_SENSOR_FTM_MODE(0x0616, imx616_setting,  WORD, BYTE),
+	CAM_SENSOR_FTM_MODE(0x8054, gc8054_setting,  WORD, BYTE),
+	CAM_SENSOR_FTM_MODE(0x88,   ov8856_setting,  WORD, BYTE),
+	CAM_SENSOR_FTM_MODE(0x2b,   ov02b10_setting, BYTE, BYTE),
+	CAM_SENSOR_FTM_MODE(0x02,   gc02m1b_setting, BYTE, BYTE),
+};
+
+static const struct cam_sensor_ftm_mode *cam_sensor_find_ftm_mode(
+	uint16_t sensor_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cam_sensor_ftm_modes); i++)
+		if (cam_sensor_ftm_modes[i].sensor_id == sensor_id)
+			return &cam_sensor_ftm_modes[i];
+
+	return NULL;
+}
+
+static int cam_sensor_ftm_write(struct cam_sensor_ctrl_t *s_ctrl,
+	const struct cam_sensor_i2c_reg_setting_array *array,
+	enum camera_sensor_i2c_type addr_type,
+	enum camera_sensor_i2c_type data_type)
+{
+	struct cam_sensor_i2c_reg_setting setting = {
+		.reg_setting = (struct cam_sensor_i2c_reg_array *)
+			array->reg_setting,
+		.size = array->size,
+		.addr_type = addr_type,
+		.data_type = data_type,
+		.delay = array->delay,
+	};
+
+	return camera_io_dev_write(&s_ctrl->io_master_info, &setting, false);
+}
+
+static int cam_sensor_ftm_power_up(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	const struct cam_sensor_ftm_mode *mode;
+	uint16_t sensor_id = s_ctrl->sensordata->slave_info.sensor_id;
+	int rc;
+
+	mode = cam_sensor_find_ftm_mode(sensor_id);
+	if (!mode) {
+		CAM_ERR(CAM_SENSOR, "no factory-test mode for sensor 0x%x",
+			sensor_id);
+		return -ENOTSUPP;
+	}
+
+	if (s_ctrl->in_factory_test) {
+		CAM_WARN(CAM_SENSOR, "Factory test is already running");
+		return -EBUSY;
+	}
+
+	rc = cam_sensor_power_up(s_ctrl);
+	if (rc < 0) {
+		CAM_ERR(CAM_SENSOR, "factory-test power up failed: %d", rc);
+		return rc;
+	}
+
+	s_ctrl->in_factory_test = true;
+
+	rc = cam_sensor_ftm_write(s_ctrl, mode->first, mode->addr_type,
+				  mode->data_type);
+	if (rc >= 0 && mode->second)
+		rc = cam_sensor_ftm_write(s_ctrl, mode->second,
+					  mode->addr_type, mode->data_type);
+	if (rc < 0) {
+		CAM_ERR(CAM_SENSOR,
+			"factory-test setting of sensor 0x%x failed: %d",
+			sensor_id, rc);
+		cam_sensor_power_down(s_ctrl);
+		s_ctrl->in_factory_test = false;
+		return rc;
+	}
+
+	CAM_INFO(CAM_SENSOR, "sensor 0x%x streaming for factory test",
+		 sensor_id);
+
+	return 0;
+}
+
+static int cam_sensor_ftm_power_down(struct cam_sensor_ctrl_t *s_ctrl)
+{
+	uint16_t sensor_id = s_ctrl->sensordata->slave_info.sensor_id;
+	int rc;
+
+	if (!s_ctrl->in_factory_test) {
+		CAM_WARN(CAM_SENSOR, "No factory test in progress");
+		return -EINVAL;
+	}
+
+	if (cam_sensor_find_ftm_mode(sensor_id)) {
+		rc = cam_sensor_ftm_write(s_ctrl, &sensor_settings.streamoff,
+					  CAMERA_SENSOR_I2C_TYPE_WORD,
+					  CAMERA_SENSOR_I2C_TYPE_BYTE);
+		if (rc < 0)
+			CAM_ERR(CAM_SENSOR,
+				"factory-test stream off failed: %d", rc);
+	}
+
+	rc = cam_sensor_power_down(s_ctrl);
+	CAM_INFO(CAM_SENSOR, "factory-test power down: %d", rc);
+
+	return rc;
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 static long cam_sensor_subdev_ioctl(struct v4l2_subdev *sd,
 	unsigned int cmd, void *arg)
 {
@@ -19,6 +205,23 @@ static long cam_sensor_subdev_ioctl(struct v4l2_subdev *sd,
 	case VIDIOC_CAM_CONTROL:
 		rc = cam_sensor_driver_cmd(s_ctrl, arg);
 		break;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	case VIDIOC_CAM_FTM_POWNER_UP:
+		/*
+		 * cam_sensor_driver_cmd() takes this for the ordinary
+		 * operations; the factory test drives the same hardware and
+		 * has to be serialised against them.
+		 */
+		mutex_lock(&s_ctrl->cam_sensor_mutex);
+		rc = cam_sensor_ftm_power_up(s_ctrl);
+		mutex_unlock(&s_ctrl->cam_sensor_mutex);
+		break;
+	case VIDIOC_CAM_FTM_POWNER_DOWN:
+		mutex_lock(&s_ctrl->cam_sensor_mutex);
+		rc = cam_sensor_ftm_power_down(s_ctrl);
+		mutex_unlock(&s_ctrl->cam_sensor_mutex);
+		break;
+#endif
 	default:
 		CAM_ERR(CAM_SENSOR, "Invalid ioctl cmd: %d", cmd);
 		rc = -EINVAL;
@@ -67,7 +270,16 @@ static int cam_sensor_subdev_close(struct v4l2_subdev *sd,
 	s_ctrl->open_cnt--;
 	CAM_DBG(CAM_SENSOR, "sensor Subdev open count %d", s_ctrl->open_cnt);
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * A factory-test session powers the sensor down through its own
+	 * ioctl; shutting it down again here would power down hardware
+	 * that is already off.
+	 */
+	if (s_ctrl->open_cnt == 0 && !s_ctrl->in_factory_test)
+#else
 	if (s_ctrl->open_cnt == 0)
+#endif
 		cam_sensor_shutdown(s_ctrl);
 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
 
