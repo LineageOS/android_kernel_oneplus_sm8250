@@ -71,6 +71,26 @@ void cam_debug_log(unsigned int module_id, const char *func, const int line,
  */
 const char *cam_get_module_name(unsigned int module_id);
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+#include <linux/sched.h>
+
+/*
+ * The OnePlus camera performance tooling correlates these logs with the
+ * userspace camera provider, so every line is prefixed with the calling
+ * task's thread-group and thread id, and errors and warnings are emitted
+ * at their own printk levels instead of KERN_INFO.
+ */
+#define CAM_LOG_ERR             pr_err
+#define CAM_LOG_WARN            pr_warn
+#define CAM_LOG_TASK_FMT        "[%d %d] "
+#define CAM_LOG_TASK_ARGS       task_tgid_nr(current), task_pid_nr(current),
+#else
+#define CAM_LOG_ERR             pr_info
+#define CAM_LOG_WARN            pr_info
+#define CAM_LOG_TASK_FMT        ""
+#define CAM_LOG_TASK_ARGS
+#endif
+
 /*
  * CAM_ERR
  * @brief    :  This Macro will print error logs
@@ -80,7 +100,8 @@ const char *cam_get_module_name(unsigned int module_id);
  * @args     :  Arguments which needs to be print in log
  */
 #define CAM_ERR(__module, fmt, args...)                            \
-	pr_info("CAM_ERR: %s: %s: %d " fmt "\n",                   \
+	CAM_LOG_ERR(CAM_LOG_TASK_FMT "CAM_ERR: %s: %s: %d " fmt "\n",     \
+		CAM_LOG_TASK_ARGS                                  \
 		cam_get_module_name(__module), __func__,  __LINE__, ##args)
 /*
  * CAM_WARN
@@ -91,7 +112,8 @@ const char *cam_get_module_name(unsigned int module_id);
  * @args     :  Arguments which needs to be print in log
  */
 #define CAM_WARN(__module, fmt, args...)                           \
-	pr_info("CAM_WARN: %s: %s: %d " fmt "\n",                  \
+	CAM_LOG_WARN(CAM_LOG_TASK_FMT "CAM_WARN: %s: %s: %d " fmt "\n",   \
+		CAM_LOG_TASK_ARGS                                  \
 		cam_get_module_name(__module), __func__,  __LINE__, ##args)
 /*
  * CAM_INFO
@@ -102,7 +124,8 @@ const char *cam_get_module_name(unsigned int module_id);
  * @args     :  Arguments which needs to be print in log
  */
 #define CAM_INFO(__module, fmt, args...)                           \
-	pr_info("CAM_INFO: %s: %s: %d " fmt "\n",                     \
+	pr_info(CAM_LOG_TASK_FMT "CAM_INFO: %s: %s: %d " fmt "\n",        \
+		CAM_LOG_TASK_ARGS                                  \
 		cam_get_module_name(__module), __func__,  __LINE__, ##args)
 
 /*
