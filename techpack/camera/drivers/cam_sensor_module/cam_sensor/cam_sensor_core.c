@@ -489,6 +489,48 @@ int32_t cam_sensor_update_slave_info(struct cam_cmd_probe *probe_info,
 	return rc;
 }
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The OnePlus camera HAL appends a second cam_cmd_probe to the probe
+ * command buffer.  It describes where the module publishes its vendor
+ * identifier, which tells apart modules that report the same sensor id.
+ * The descriptor is optional: a buffer carrying only the Qualcomm layout
+ * leaves the identification zeroed and no vendor check is made.
+ */
+static void cam_sensor_update_id_info(void *cmd_buf, uint32_t cmd_buf_length,
+	size_t remain_len, struct cam_sensor_ctrl_t *s_ctrl)
+{
+	struct cam_camera_id_info *id_info = &s_ctrl->sensordata->id_info;
+	struct cam_cmd_probe *probe_info;
+	size_t offset = sizeof(struct cam_cmd_i2c_info) +
+		sizeof(struct cam_cmd_probe);
+
+	memset(id_info, 0, sizeof(*id_info));
+
+	/*
+	 * cmd_buf_length says how much userspace actually described, and so
+	 * whether the second descriptor is there at all; remain_len is the
+	 * rest of the mapping and only bounds the read.
+	 */
+	if (cmd_buf_length < offset + sizeof(struct cam_cmd_probe) ||
+		remain_len < offset + sizeof(struct cam_cmd_probe)) {
+		CAM_DBG(CAM_SENSOR, "no module identification descriptor");
+		return;
+	}
+
+	probe_info = (struct cam_cmd_probe *)(cmd_buf + offset);
+	id_info->sensor_slave_addr = probe_info->reserved;
+	id_info->sensor_id_reg_addr = probe_info->reg_addr;
+	id_info->sensor_id = probe_info->expected_data;
+	id_info->sensor_addr_type = probe_info->addr_type;
+
+	CAM_DBG(CAM_SENSOR,
+		"module slave addr: 0x%x id addr: 0x%x expected id: 0x%x",
+		id_info->sensor_slave_addr, id_info->sensor_id_reg_addr,
+		id_info->sensor_id);
+}
+#endif
+
 int32_t cam_handle_cmd_buffers_for_probe(void *cmd_buf,
 	struct cam_sensor_ctrl_t *s_ctrl,
 	int32_t cmd_buf_num, uint32_t cmd_buf_length, size_t remain_len,
@@ -521,6 +563,10 @@ int32_t cam_handle_cmd_buffers_for_probe(void *cmd_buf,
 			CAM_ERR(CAM_SENSOR, "Updating the slave Info");
 			return rc;
 		}
+#ifdef CONFIG_ONEPLUS_CAMERA
+		cam_sensor_update_id_info(cmd_buf, cmd_buf_length, remain_len,
+					  s_ctrl);
+#endif
 		cmd_buf = probe_info;
 	}
 		break;
@@ -749,6 +795,141 @@ void cam_sensor_shutdown(struct cam_sensor_ctrl_t *s_ctrl)
 	s_ctrl->sensor_state = CAM_SENSOR_INIT;
 }
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+#define CAM_SENSOR_ID_IMX586		0x586
+#define CAM_SENSOR_ID_IMX481		0x481
+#define CAM_SENSOR_ID_IMX689		0x689
+
+/* IMX481 publishes its module identifier from OTP page 0x1b. */
+#define CAM_IMX481_OTP_PAGE_ADDR	0x0A02
+#define CAM_IMX481_OTP_PAGE_VENDOR	0x1B
+#define CAM_IMX481_OTP_READ_ADDR	0x0A00
+#define CAM_IMX481_OTP_READ_START	0x01
+#define CAM_IMX481_OTP_STATUS_ADDR	0x0A01
+#define CAM_IMX481_OTP_STATUS_DONE	0x01
+#define CAM_IMX481_OTP_STATUS_POLL_MS	100
+
+static int cam_sensor_write_reg(struct cam_sensor_ctrl_t *s_ctrl,
+	uint32_t addr, uint32_t data)
+{
+	struct cam_sensor_i2c_reg_array reg = {
+		.reg_addr = addr,
+		.reg_data = data,
+	};
+	struct cam_sensor_i2c_reg_setting setting = {
+		.reg_setting = &reg,
+		.size = 1,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+	};
+
+	return camera_io_dev_write(&s_ctrl->io_master_info, &setting, false);
+}
+
+static int cam_sensor_imx481_read_vendor_id(struct cam_sensor_ctrl_t *s_ctrl,
+	uint32_t *vendor_id)
+{
+	struct cam_camera_id_info *id_info = &s_ctrl->sensordata->id_info;
+	int rc;
+
+	rc = cam_sensor_write_reg(s_ctrl, CAM_IMX481_OTP_PAGE_ADDR,
+				  CAM_IMX481_OTP_PAGE_VENDOR);
+	if (rc < 0)
+		return rc;
+
+	rc = cam_sensor_write_reg(s_ctrl, CAM_IMX481_OTP_READ_ADDR,
+				  CAM_IMX481_OTP_READ_START);
+	if (rc < 0)
+		return rc;
+
+	rc = camera_io_dev_poll(&s_ctrl->io_master_info,
+				CAM_IMX481_OTP_STATUS_ADDR,
+				CAM_IMX481_OTP_STATUS_DONE, 0,
+				CAMERA_SENSOR_I2C_TYPE_WORD,
+				CAMERA_SENSOR_I2C_TYPE_BYTE,
+				CAM_IMX481_OTP_STATUS_POLL_MS);
+	if (rc < 0)
+		CAM_WARN(CAM_SENSOR, "OTP status poll failed, reading anyway");
+
+	return camera_io_dev_read(&s_ctrl->io_master_info,
+				  id_info->sensor_id_reg_addr, vendor_id,
+				  CAMERA_SENSOR_I2C_TYPE_WORD,
+				  CAMERA_SENSOR_I2C_TYPE_BYTE);
+}
+
+/*
+ * Several OnePlus SM8250 modules report the same sensor id but carry
+ * different optics and need different tuning, so the camera HAL probes
+ * them once per module vendor and relies on the module identifier to
+ * reject the variants it did not ask for.  The identifier lives either in
+ * a sensor register, in sensor OTP, or behind the module's own slave
+ * address, depending on the sensor.
+ */
+static int cam_sensor_match_module_vendor(struct cam_sensor_ctrl_t *s_ctrl,
+	uint32_t chipid)
+{
+	struct cam_camera_id_info *id_info = &s_ctrl->sensordata->id_info;
+	uint32_t vendor_id = 0;
+	uint32_t sensor_sid;
+	int rc = 0;
+
+	if (!id_info->sensor_id_reg_addr)
+		return 0;
+
+	switch (chipid) {
+	case CAM_SENSOR_ID_IMX586:
+		/* Read through the module's own slave address. */
+		sensor_sid = s_ctrl->io_master_info.cci_client->sid;
+		s_ctrl->io_master_info.cci_client->sid =
+			id_info->sensor_slave_addr >> 1;
+		rc = camera_io_dev_read(&s_ctrl->io_master_info,
+					id_info->sensor_id_reg_addr, &vendor_id,
+					CAMERA_SENSOR_I2C_TYPE_WORD,
+					CAMERA_SENSOR_I2C_TYPE_BYTE);
+		s_ctrl->io_master_info.cci_client->sid = sensor_sid;
+		vendor_id >>= 4;
+		break;
+	case CAM_SENSOR_ID_IMX689:
+		rc = camera_io_dev_read(&s_ctrl->io_master_info,
+					id_info->sensor_id_reg_addr, &vendor_id,
+					id_info->sensor_addr_type,
+					CAMERA_SENSOR_I2C_TYPE_BYTE);
+		vendor_id >>= 4;
+		break;
+	case CAM_SENSOR_ID_IMX481:
+		rc = cam_sensor_imx481_read_vendor_id(s_ctrl, &vendor_id);
+		if (rc >= 0 && !vendor_id) {
+			/*
+			 * A zero identifier means the OTP read did not
+			 * complete rather than that the module is wrong;
+			 * fall back to the sensor id match alone.
+			 */
+			CAM_WARN(CAM_SENSOR, "no IMX481 module identifier");
+			return 0;
+		}
+		break;
+	default:
+		return 0;
+	}
+
+	if (rc < 0) {
+		CAM_ERR(CAM_SENSOR,
+			"failed to read module identifier of 0x%x: %d",
+			chipid, rc);
+		return rc;
+	}
+
+	CAM_INFO(CAM_SENSOR,
+		"sensor 0x%x module id 0x%x expected 0x%x", chipid, vendor_id,
+		id_info->sensor_id);
+
+	if (vendor_id != id_info->sensor_id)
+		return -ENODEV;
+
+	return 0;
+}
+#endif /* CONFIG_ONEPLUS_CAMERA */
+
 int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
 {
 	int rc = 0;
@@ -778,6 +959,13 @@ int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
 				chipid, slave_info->sensor_id);
 		return -ENODEV;
 	}
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+	rc = cam_sensor_match_module_vendor(s_ctrl, chipid);
+	if (rc < 0)
+		return rc;
+#endif
+
 	return rc;
 }
 

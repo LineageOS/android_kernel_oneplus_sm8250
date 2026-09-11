@@ -332,6 +332,29 @@ struct cam_camera_slave_info {
 	uint8_t  i2c_freq_mode;
 };
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/**
+ * struct cam_camera_id_info - OnePlus camera module identification
+ *
+ * @sensor_slave_addr : slave address the identification register lives
+ *                      behind, when it is not the sensor's own
+ * @sensor_id_reg_addr: identification register address
+ * @sensor_id         : expected module vendor identifier
+ * @sensor_addr_type  : register address width
+ *
+ * Several OnePlus SM8250 modules report the same sensor id but need
+ * different tuning, and are told apart by a vendor identifier the module
+ * publishes separately.  The camera HAL describes where to find it in a
+ * second cam_cmd_probe appended to the probe command buffer.
+ */
+struct cam_camera_id_info {
+	uint16_t sensor_slave_addr;
+	uint32_t sensor_id_reg_addr;
+	uint32_t sensor_id;
+	uint8_t  sensor_addr_type;
+};
+#endif
+
 struct msm_sensor_init_params {
 	int modes_supported;
 	unsigned int sensor_mount_angle;
@@ -370,6 +393,9 @@ struct cam_sensor_power_setting {
 
 struct cam_sensor_board_info {
 	struct cam_camera_slave_info slave_info;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	struct cam_camera_id_info id_info;
+#endif
 	int32_t sensor_mount_angle;
 	int32_t secure_mode;
 	int modes_supported;
