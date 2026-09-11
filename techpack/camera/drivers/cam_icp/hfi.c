@@ -425,7 +425,17 @@ int hfi_set_fw_dump_level(uint32_t lvl)
 	fw_dump_level_switch_prop->pkt_type = HFI_CMD_SYS_SET_PROPERTY;
 	fw_dump_level_switch_prop->num_prop = 1;
 	fw_dump_level_switch_prop->prop_data[0] = HFI_PROP_SYS_FW_DUMP_CFG;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * An ICP hang is only diagnosable from the dump the firmware takes
+	 * at the moment it fails, so never let userspace turn dumping off
+	 * entirely; it may still ask for the stronger always-dump mode.
+	 */
+	fw_dump_level_switch_prop->prop_data[1] =
+		max_t(uint32_t, lvl, HFI_SET_HANG_DUMP_ON_FAILURE);
+#else
 	fw_dump_level_switch_prop->prop_data[1] = lvl;
+#endif
 
 	CAM_DBG(CAM_HFI, "prop->size = %d\n"
 			 "prop->pkt_type = %d\n"
