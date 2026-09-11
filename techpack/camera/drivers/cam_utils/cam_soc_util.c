@@ -1234,6 +1234,12 @@ static int cam_soc_util_get_dt_regulator_info
 			return -EINVAL;
 		}
 
+		if (count > CAM_SOC_MAX_REGULATOR) {
+			CAM_ERR(CAM_UTIL, "too many regulators: %d, max %d",
+				count, CAM_SOC_MAX_REGULATOR);
+			return -EINVAL;
+		}
+
 		soc_info->num_rgltr = count;
 
 	} else {
