@@ -35,7 +35,16 @@
 
 #define MAXIMUM_LINKS_PER_SESSION  7
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The OnePlus camera HAL recovers from a device error by resubmitting
+ * the request rather than by rebuilding the session, so CRM has to keep
+ * retrying for long enough for that to happen.
+ */
+#define MAXIMUM_RETRY_ATTEMPTS 6
+#else
 #define MAXIMUM_RETRY_ATTEMPTS 2
+#endif
 
 #define MINIMUM_WORKQUEUE_SCHED_TIME_IN_MS 5
 
@@ -394,6 +403,10 @@ struct cam_req_mgr_core_link {
 	uint32_t    trigger_cnt[CAM_REQ_MGR_MAX_TRIGGERS];
 	bool                                 skip_wd_validation;
 	uint64_t                             last_applied_jiffies;
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/* No request has been scheduled since the link was activated. */
+	bool                                 is_first_req;
+#endif
 };
 
 /**

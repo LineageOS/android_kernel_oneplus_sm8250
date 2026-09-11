@@ -650,6 +650,16 @@ static void __cam_req_mgr_validate_crm_wd_timer(
 		"rd_idx: %d idx: %d current_frame_timeout: %d ms",
 		in_q->rd_idx, idx, current_frame_timeout);
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * Neither frame asked for extra time, so leave the watchdog as the
+	 * first request set it.  Resetting it to the default here would
+	 * undo the long-exposure allowance before the exposure completes.
+	 */
+	if (!current_frame_timeout && !next_frame_timeout)
+		return;
+#endif
+
 	spin_lock_bh(&link->link_state_spin_lock);
 	if (link->watchdog) {
 		if ((next_frame_timeout + CAM_REQ_MGR_WATCHDOG_TIMEOUT) >
@@ -2457,6 +2467,27 @@ int cam_req_mgr_process_sched_req(void *priv, void *data)
 		slot->additional_timeout = sched_req->additional_timeout;
 	}
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+	/*
+	 * The first request of a session carries the exposure time the
+	 * whole session is configured for, and streaming on can take most
+	 * of it.  Give the watchdog that long before the first frame is
+	 * expected, otherwise a long exposure trips it during start-up.
+	 */
+	if (link->is_first_req) {
+		link->is_first_req = false;
+		if (sched_req->additional_timeout >
+			CAM_REQ_MGR_WATCHDOG_TIMEOUT) {
+			spin_lock_bh(&link->link_state_spin_lock);
+			if (link->watchdog)
+				crm_timer_modify(link->watchdog,
+					sched_req->additional_timeout +
+					CAM_REQ_MGR_WATCHDOG_TIMEOUT - 1);
+			spin_unlock_bh(&link->link_state_spin_lock);
+		}
+	}
+#endif
+
 	link->open_req_cnt++;
 	__cam_req_mgr_inc_idx(&in_q->wr_idx, 1, in_q->num_slots);
 
@@ -4240,6 +4271,9 @@ int cam_req_mgr_link_control(struct cam_req_mgr_link_control *control)
 		if (control->ops == CAM_REQ_MGR_LINK_ACTIVATE) {
 			spin_lock_bh(&link->link_state_spin_lock);
 			link->state = CAM_CRM_LINK_STATE_READY;
+#ifdef CONFIG_ONEPLUS_CAMERA
+			link->is_first_req = true;
+#endif
 			spin_unlock_bh(&link->link_state_spin_lock);
 			if (control->init_timeout[i])
 				link->skip_wd_validation = true;
@@ -4287,6 +4321,9 @@ int cam_req_mgr_link_control(struct cam_req_mgr_link_control *control)
 			spin_lock_bh(&link->link_state_spin_lock);
 			link->state = CAM_CRM_LINK_STATE_IDLE;
 			link->skip_wd_validation = false;
+#ifdef CONFIG_ONEPLUS_CAMERA
+			link->is_first_req = false;
+#endif
 			crm_timer_exit(&link->watchdog);
 			spin_unlock_bh(&link->link_state_spin_lock);
 		} else {
