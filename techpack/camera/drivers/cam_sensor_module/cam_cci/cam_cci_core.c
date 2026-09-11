@@ -8,6 +8,7 @@
 #include "cam_cci_core.h"
 #include "cam_cci_dev.h"
 #include "cam_cci_api.h"
+#include "cam_cci_ctrl_interface.h"
 
 static uint32_t cam_cci_retry(struct cci_device *cci_dev,
 	enum cci_i2c_master_t master,
@@ -1865,6 +1866,28 @@ static int32_t cam_cci_write(struct v4l2_subdev *sd,
 	return rc;
 }
 
+/*
+ * cam_cci_control_interface() below lets a client which is not a camera
+ * subdevice initialise and release a controller this driver otherwise
+ * owns, so camera transfers have to be serialised against it.  On a stock
+ * Qualcomm configuration there is no such client and the controller is
+ * only released by the subdevice that acquired it, so the extra
+ * serialisation is not taken.
+ */
+static inline void cam_cci_lock_shared_ctrl(struct cci_device *cci_dev)
+{
+#ifdef CONFIG_ONEPLUS_CAMERA
+	mutex_lock(&cci_dev->init_mutex);
+#endif
+}
+
+static inline void cam_cci_unlock_shared_ctrl(struct cci_device *cci_dev)
+{
+#ifdef CONFIG_ONEPLUS_CAMERA
+	mutex_unlock(&cci_dev->init_mutex);
+#endif
+}
+
 int32_t cam_cci_core_cfg(struct v4l2_subdev *sd,
 	struct cam_cci_ctrl *cci_ctrl)
 {
@@ -1906,7 +1929,9 @@ int32_t cam_cci_core_cfg(struct v4l2_subdev *sd,
 		mutex_unlock(&cci_dev->init_mutex);
 		break;
 	case MSM_CCI_I2C_READ:
+		cam_cci_lock_shared_ctrl(cci_dev);
 		rc = cam_cci_read_bytes(sd, cci_ctrl);
+		cam_cci_unlock_shared_ctrl(cci_dev);
 		break;
 	case MSM_CCI_I2C_WRITE:
 	case MSM_CCI_I2C_WRITE_SEQ:
@@ -1914,7 +1939,9 @@ int32_t cam_cci_core_cfg(struct v4l2_subdev *sd,
 	case MSM_CCI_I2C_WRITE_SYNC:
 	case MSM_CCI_I2C_WRITE_ASYNC:
 	case MSM_CCI_I2C_WRITE_SYNC_BLOCK:
+		cam_cci_lock_shared_ctrl(cci_dev);
 		rc = cam_cci_write(sd, cci_ctrl);
+		cam_cci_unlock_shared_ctrl(cci_dev);
 		break;
 	case MSM_CCI_GPIO_WRITE:
 		break;
@@ -1957,3 +1984,127 @@ int32_t cam_cci_client_ops(struct v4l2_subdev *sd, unsigned int cmd,
 
 	return rc;
 }
+
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The VL53L1 time-of-flight sensor shares CCI master 1 with the camera
+ * sensors but is an input device, not a camera subdevice, so it has no
+ * cam_cci_ctrl of its own and cannot go through cam_cci_core_cfg().
+ * Give it a single-client entry point onto the same controller.
+ *
+ * There is exactly one such client, so the transfer state below is
+ * per-driver rather than per-client; cci_dev->init_mutex serialises it
+ * against itself and against the camera subdevices.
+ */
+#define CAM_CCI_TOF_SLAVE_ADDR		0x52
+#define CAM_CCI_TOF_MAX_WRITE		300
+
+static struct cam_sensor_cci_client cam_cci_tof_client;
+static struct cam_cci_ctrl cam_cci_tof_ctrl;
+static struct cam_sensor_i2c_reg_array cam_cci_tof_regs[CAM_CCI_TOF_MAX_WRITE];
+
+static int32_t cam_cci_tof_read(struct v4l2_subdev *sd,
+	struct camera_cci_transfer *xfer)
+{
+	struct cam_cci_read_cfg *read_cfg =
+		&cam_cci_tof_ctrl.cfg.cci_i2c_read_cfg;
+
+	cam_cci_tof_ctrl.cmd = MSM_CCI_I2C_READ;
+	read_cfg->addr = xfer->addr;
+	read_cfg->addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
+	read_cfg->data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
+	read_cfg->data = xfer->data;
+	read_cfg->num_byte = xfer->count;
+
+	return cam_cci_read_bytes(sd, &cam_cci_tof_ctrl);
+}
+
+static int32_t cam_cci_tof_write(struct v4l2_subdev *sd,
+	struct camera_cci_transfer *xfer)
+{
+	struct cam_sensor_i2c_reg_setting *write_cfg =
+		&cam_cci_tof_ctrl.cfg.cci_i2c_write_cfg;
+	uint16_t i;
+
+	if (xfer->count > CAM_CCI_TOF_MAX_WRITE) {
+		CAM_ERR(CAM_CCI, "write of %u bytes exceeds the %u byte limit",
+			xfer->count, CAM_CCI_TOF_MAX_WRITE);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < xfer->count; i++) {
+		cam_cci_tof_regs[i].reg_addr = xfer->addr + i;
+		cam_cci_tof_regs[i].reg_data = xfer->data[i];
+		cam_cci_tof_regs[i].delay = 0;
+		cam_cci_tof_regs[i].data_mask = 0;
+	}
+
+	cam_cci_tof_ctrl.cmd = MSM_CCI_I2C_WRITE;
+	write_cfg->reg_setting = cam_cci_tof_regs;
+	write_cfg->addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
+	write_cfg->data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
+	write_cfg->size = xfer->count;
+
+	return cam_cci_write(sd, &cam_cci_tof_ctrl);
+}
+
+int32_t cam_cci_control_interface(void *control)
+{
+	struct camera_cci_transfer *xfer = control;
+	struct v4l2_subdev *sd;
+	struct cci_device *cci_dev;
+	int32_t rc;
+
+	if (!xfer)
+		return -EINVAL;
+
+	sd = cam_cci_get_subdev(CCI_DEVICE_1);
+	if (!sd) {
+		CAM_ERR(CAM_CCI, "CCI %d is not registered", CCI_DEVICE_1);
+		return -ENODEV;
+	}
+
+	cci_dev = v4l2_get_subdevdata(sd);
+	if (!cci_dev) {
+		CAM_ERR(CAM_CCI, "CCI %d has no device data", CCI_DEVICE_1);
+		return -ENODEV;
+	}
+
+	if ((xfer->cmd == CAMERA_CCI_READ || xfer->cmd == CAMERA_CCI_WRITE) &&
+		(!xfer->data || !xfer->count))
+		return -EINVAL;
+
+	mutex_lock(&cci_dev->init_mutex);
+	switch (xfer->cmd) {
+	case CAMERA_CCI_INIT:
+		memset(&cam_cci_tof_ctrl, 0, sizeof(cam_cci_tof_ctrl));
+		memset(&cam_cci_tof_client, 0, sizeof(cam_cci_tof_client));
+		cam_cci_tof_ctrl.cci_info = &cam_cci_tof_client;
+		cam_cci_tof_client.cci_i2c_master = MASTER_1;
+		cam_cci_tof_client.i2c_freq_mode = I2C_FAST_PLUS_MODE;
+		cam_cci_tof_client.sid = CAM_CCI_TOF_SLAVE_ADDR >> 1;
+		cam_cci_tof_client.retries = 3;
+		rc = cam_cci_init(sd, &cam_cci_tof_ctrl);
+		break;
+	case CAMERA_CCI_RELEASE:
+		rc = cam_cci_release(sd, MASTER_1);
+		break;
+	case CAMERA_CCI_READ:
+		rc = cam_cci_tof_read(sd, xfer);
+		break;
+	case CAMERA_CCI_WRITE:
+		rc = cam_cci_tof_write(sd, xfer);
+		break;
+	default:
+		rc = -ENOIOCTLCMD;
+		break;
+	}
+	mutex_unlock(&cci_dev->init_mutex);
+
+	if (rc < 0)
+		CAM_ERR(CAM_CCI, "cmd %d failed: %d", xfer->cmd, rc);
+
+	return rc;
+}
+EXPORT_SYMBOL(cam_cci_control_interface);
+#endif /* CONFIG_ONEPLUS_CAMERA */
