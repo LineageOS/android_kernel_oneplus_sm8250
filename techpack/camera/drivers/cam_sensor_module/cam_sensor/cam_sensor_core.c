@@ -1403,6 +1403,29 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 	}
 		break;
 	case CAM_RELEASE_DEV: {
+#ifdef CONFIG_ONEPLUS_CAMERA
+		/*
+		 * The OnePlus camera HAL releases a sensor without stopping
+		 * it first when it tears a session down after an error.
+		 * Rejecting the release leaves the sensor streaming into a
+		 * link that no longer exists, and the request manager then
+		 * reports an endless run of frames with no request, so stop
+		 * the sensor here and let the release proceed.
+		 */
+		if (s_ctrl->sensor_state == CAM_SENSOR_START) {
+			CAM_WARN(CAM_SENSOR,
+				"Release without stop, streaming off sensor");
+			if (s_ctrl->i2c_data.streamoff_settings.is_settings_valid &&
+				!s_ctrl->i2c_data.streamoff_settings.request_id) {
+				rc = cam_sensor_apply_settings(s_ctrl, 0,
+					CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMOFF);
+				if (rc < 0)
+					CAM_ERR(CAM_SENSOR,
+						"cannot apply streamoff settings");
+			}
+			s_ctrl->sensor_state = CAM_SENSOR_ACQUIRE;
+		}
+#endif
 		if ((s_ctrl->sensor_state == CAM_SENSOR_INIT) ||
 			(s_ctrl->sensor_state == CAM_SENSOR_START)) {
 			rc = -EINVAL;
