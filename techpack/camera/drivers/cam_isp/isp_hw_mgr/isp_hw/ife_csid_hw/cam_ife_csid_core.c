@@ -29,7 +29,18 @@
 
 /* Timeout values in usec */
 #define CAM_IFE_CSID_TIMEOUT_SLEEP_US                  1000
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * CSID reset is issued while the OnePlus sensors are still streaming, so
+ * it only completes once the frame in flight has drained.  At the lowest
+ * supported rate a full-resolution frame takes longer than the stock
+ * timeout, and the reset is reported as failed even though it completes
+ * a moment later.
+ */
+#define CAM_IFE_CSID_TIMEOUT_ALL_US                    300000
+#else
 #define CAM_IFE_CSID_TIMEOUT_ALL_US                    100000
+#endif
 
 /*
  * Constant Factors needed to change QTimer ticks to nanoseconds

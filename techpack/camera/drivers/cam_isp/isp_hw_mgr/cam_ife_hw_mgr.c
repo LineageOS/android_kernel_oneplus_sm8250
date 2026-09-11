@@ -28,6 +28,17 @@
 #define CAM_IFE_HW_ENTRIES_MAX  20
 #define CAM_IFE_HW_CONFIG_WAIT_MAX_TRY  3
 
+#ifdef CONFIG_ONEPLUS_CAMERA
+/*
+ * The OnePlus camera HAL submits larger configuration packets than the
+ * stock one and the CDM needs longer to retire them; at 30 ms the wait
+ * expires mid-configuration and the frame is reported as a CDM hang.
+ */
+#define CAM_IFE_HW_CONFIG_WAIT_MS       60
+#else
+#define CAM_IFE_HW_CONFIG_WAIT_MS       30
+#endif
+
 #define TZ_SVC_SMMU_PROGRAM 0x15
 #define TZ_SAFE_SYSCALL_ID  0x3
 #define CAM_IFE_SAFE_DISABLE 0
@@ -3835,7 +3846,7 @@ static int cam_ife_mgr_config_hw(void *hw_mgr_priv,
 		for (i = 0; i < CAM_IFE_HW_CONFIG_WAIT_MAX_TRY; i++) {
 			rem_jiffies = wait_for_completion_timeout(
 				&ctx->config_done_complete,
-				msecs_to_jiffies(30));
+				msecs_to_jiffies(CAM_IFE_HW_CONFIG_WAIT_MS));
 			if (rem_jiffies == 0) {
 				if (!cam_cdm_detect_hang_error(
 						ctx->cdm_handle)) {
